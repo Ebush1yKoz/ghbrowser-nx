@@ -1,5 +1,7 @@
-build/
+build.nx/
 *.nro
 *.elf
 *.nacp
 include/nlohmann/
+borealis/
+resources/
