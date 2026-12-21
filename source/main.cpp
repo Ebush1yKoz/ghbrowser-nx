@@ -52,6 +52,9 @@ static void addHistory(const std::string& q) {
     if (gHistory.size() > 20) gHistory.resize(20);
 }
 
+#define APP_VERSION_STR "0.10.0"
+static bool gQuitRequest = false;
+
 static bool isFavName(const std::string& n) {
     for (auto& r : gFavs) if (r.name == n) return true;
     return false;
@@ -213,7 +216,7 @@ static void logLine(const char* s) {
 
 // ---------- SDL basics ----------
 static const int SW = 1280, SH = 720;
-static const int VIEW_TOP = 98, VIEW_BOT = 650, X0 = 40, CW = 1176, BTN_H = 54;
+static const int VIEW_TOP = 85, VIEW_BOT = 641, X0 = 40, CW = 1176, BTN_H = 54;
 static const SDL_Color WHITE = {255, 255, 255, 255};
 static const SDL_Color GRAY = {170, 170, 170, 255};
 static const SDL_Color ACCENT = {110, 200, 255, 255};
@@ -496,9 +499,7 @@ struct ImgLoader {
     }
 };
 
-static bool downloadFile(const std::string& url, const std::string& fname, std::string& err, DlCtx* ctx) {
-    mkdirs(gSet.dir);
-    std::string path = joinPath(gSet.dir, fname);
+static bool downloadToPath(const std::string& url, const std::string& path, std::string& err, DlCtx* ctx) {
     FILE* f = fopen(path.c_str(), "wb");
     if (!f) { err = T("не удалось открыть файл ", "cannot open file ") + path; return false; }
     static char buf[256 * 1024];
@@ -519,6 +520,11 @@ static bool downloadFile(const std::string& url, const std::string& fname, std::
     if (rc != CURLE_OK) { err = curl_easy_strerror(rc); remove(path.c_str()); return false; }
     if (code != 200) { err = "HTTP " + std::to_string(code); remove(path.c_str()); return false; }
     return true;
+}
+
+static bool downloadFile(const std::string& url, const std::string& fname, std::string& err, DlCtx* ctx) {
+    mkdirs(gSet.dir);
+    return downloadToPath(url, joinPath(gSet.dir, fname), err, ctx);
 }
 
 // ---------- markdown -> plain text ----------
@@ -912,15 +918,22 @@ static void drawPage(Page& p) {
     if (!p.bottomNote.empty()) drawText(fit(p.bottomNote, 16, CW), 16, GRAY, X0, VIEW_BOT - 26);
 
     drawRect(0, 0, SW, VIEW_TOP - 2, {45, 45, 45, 255});
+    std::string verLabel = std::string("v") + APP_VERSION_STR;
     std::string exitLabel = T("+  Выход", "+  Exit");
     Tex et = getText(exitLabel, 20, WHITE);
     int ew = et.w + 32;
     fillRound(SW - 40 - ew, 17, ew, 38, 19, {70, 70, 70, 255});
     drawText(exitLabel, 20, WHITE, SW - 40 - ew + 16, 17 + (38 - et.h) / 2);
-    drawText(fit(p.titleFn ? p.titleFn() : p.title, 30, SW - 60 - ew - 60), 30, WHITE, 60, 17);
+    int vw = 0;
+    if (stackPages.size() == 1) {
+        Tex vt = getText(verLabel, 16, GRAY);
+        vw = vt.w + 16;
+        drawText(verLabel, 16, GRAY, SW - 40 - ew - vw + 4, 17 + (38 - vt.h) / 2);
+    }
+    drawText(fit(p.titleFn ? p.titleFn() : p.title, 30, SW - 60 - ew - vw - 60), 30, WHITE, 60, 17);
     drawRect(30, 70, SW - 60, 2, {220, 220, 220, 255});
     drawRect(0, VIEW_BOT + 2, SW, SH - VIEW_BOT, {45, 45, 45, 255});
-    drawRect(30, VIEW_BOT + 4, SW - 60, 2, {220, 220, 220, 255});
+    drawRect(30, VIEW_BOT + 13, SW - 60, 2, {220, 220, 220, 255});
 
     int hx = 40;
     xHint = {0, 0, 0, 0};
@@ -1337,6 +1350,103 @@ static std::string parentPath(const std::string& path) {
     return p.substr(0, i);
 }
 
+// ---------- self update ----------
+static std::vector<int> parseVer(const std::string& v) {
+    std::vector<int> r;
+    std::string t = v;
+    if (!t.empty() && (t[0] == 'v' || t[0] == 'V')) t = t.substr(1);
+    int cur = 0;
+    bool has = false;
+    for (char c : t) {
+        if (c >= '0' && c <= '9') { cur = cur * 10 + (c - '0'); has = true; }
+        else if (c == '.') { r.push_back(cur); cur = 0; has = false; }
+        else break;
+    }
+    if (has) r.push_back(cur);
+    return r;
+}
+
+static bool isNewer(const std::string& a, const std::string& b) {
+    std::vector<int> x = parseVer(a), y = parseVer(b);
+    size_t n = std::max(x.size(), y.size());
+    for (size_t i = 0; i < n; i++) {
+        int xi = i < x.size() ? x[i] : 0, yi = i < y.size() ? y[i] : 0;
+        if (xi != yi) return xi > yi;
+    }
+    return false;
+}
+
+struct UpdInfo { std::string tag, url, body; };
+
+static bool fetchLatest(UpdInfo& u, std::string& err) {
+    std::string body;
+    if (!httpGet("https://api.github.com/repos/Ebush1yKoz/ghbrowser-nx/releases/latest", body, err)) return false;
+    json j = json::parse(body, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) { err = "bad JSON"; return false; }
+    u.tag = S(j, "tag_name");
+    u.body = S(j, "body");
+    if (j.contains("assets") && j["assets"].is_array()) {
+        for (auto& a : j["assets"]) if (S(a, "name") == "ghbrowser.nro") u.url = S(a, "browser_download_url");
+    }
+    if (u.tag.empty()) { err = "no tag"; return false; }
+    return true;
+}
+
+static void installUpdate(const UpdInfo& u) {
+    const std::string target = "sdmc:/switch/ghbrowser.nro";
+    const std::string tmp = target + ".new";
+    DlCtx ctx = {"ghbrowser.nro"};
+    drawProgress("ghbrowser.nro", 0, 0);
+    std::string err;
+    mkdirs("sdmc:/switch");
+    if (!downloadToPath(u.url, tmp, err, &ctx)) { toast(T("Ошибка обновления: ", "Update failed: ") + err); return; }
+    bool ok = false;
+    FILE* f = fopen(tmp.c_str(), "rb");
+    if (f) {
+        char hdr[0x14] = {0};
+        size_t n = fread(hdr, 1, sizeof(hdr), f);
+        fclose(f);
+        ok = n == sizeof(hdr) && memcmp(hdr + 0x10, "NRO0", 4) == 0;
+    }
+    if (!ok) { remove(tmp.c_str()); toast(T("Скачанный файл повреждён", "Downloaded file is invalid")); return; }
+    remove(target.c_str());
+    if (rename(tmp.c_str(), target.c_str()) != 0) {
+        toast(T("Не удалось заменить файл. Новая версия сохранена: ", "Could not replace the file. New version saved as: ") + tmp);
+        return;
+    }
+    drawMessage(T("Обновлено до ", "Updated to ") + u.tag + T(". Перезапусти приложение.", ". Please restart the app."));
+    SDL_Delay(2500);
+    gQuitRequest = true;
+}
+
+static Page* buildUpdatePage(const UpdInfo& u) {
+    Page* p = new Page();
+    p->titleFn = []() { return T("Доступно обновление", "Update available"); };
+    addText(*p, T("Новая версия: ", "New version: ") + u.tag + "\n" + T("Текущая версия: ", "Current version: ") + "v" + APP_VERSION_STR, 24, WHITE, 14);
+    std::string notes = cut(cleanMarkdown(u.body), 600);
+    if (!notes.empty()) addText(*p, notes, 18, GRAY, 14);
+    addText(*p, T("Файл sdmc:/switch/ghbrowser.nro будет заменён, после чего приложение закроется.", "The file sdmc:/switch/ghbrowser.nro will be replaced and the app will close."), 18, ACCENT, 14);
+    addButton(*p, T("Обновить сейчас", "Update now"), "", [u]() { installUpdate(u); });
+    addButton(*p, T("Не сейчас", "Not now"), "", []() {
+        deferred = []() {
+            delete stackPages.back();
+            stackPages.pop_back();
+        };
+    });
+    layoutPage(*p);
+    return p;
+}
+
+static void checkUpdate(bool manual) {
+    drawMessage(T("Проверка обновлений...", "Checking for updates..."));
+    UpdInfo u;
+    std::string err;
+    if (!fetchLatest(u, err)) { if (manual) toast(T("Не удалось проверить обновления: ", "Update check failed: ") + err); return; }
+    if (!isNewer(u.tag, std::string("v") + APP_VERSION_STR)) { if (manual) toast(T("У вас последняя версия", "You have the latest version")); return; }
+    if (u.url.empty()) { if (manual) toast(T("В релизе нет файла ghbrowser.nro", "The release has no ghbrowser.nro")); return; }
+    pushPage(buildUpdatePage(u));
+}
+
 static Page* buildSettingsPage();
 
 static std::string trimQ(const std::string& q) {
@@ -1438,13 +1548,16 @@ static Page* buildSettingsPage() {
     addButton(*p, gSet.dir, T("Изменить", "Change"), []() {
         deferred = []() { pushPage(buildDirPage(gSet.dir)); };
     });
+    addButton(*p, T("Проверить обновления", "Check for updates"), T("Проверить", "Check"), []() {
+        deferred = []() { checkUpdate(true); };
+    });
     pushItem(*p, K_RULE);
     {
         Item& t = pushItem(*p, K_TEXT);
         t.text = "GitHub browser for Nintendo Switch";
         t.size = 28; t.bold = true; t.gap = 6;
     }
-    addText(*p, "v0.9.1", 18, GRAY, 10);
+    addText(*p, std::string("v") + APP_VERSION_STR, 18, GRAY, 10);
     p->bottomNote = T("Автор: ", "Author: ") + std::string("Max Jansen, ") + std::to_string(currentYear()) + ", email: jansen.max.dev@gmail.com";
     layoutPage(*p);
     return p;
@@ -1622,6 +1735,8 @@ static int runApp() {
 
     stackPages.push_back(buildRepoPage());
     logLine("first page ok");
+    checkUpdate(false);
+    logLine("update check ok");
 
     bool running = true;
     bool touching = false, dragged = false, sbDrag = false;
@@ -1635,7 +1750,7 @@ static int runApp() {
     const u64 LM = HidNpadButton_Left | HidNpadButton_StickLLeft | HidNpadButton_L;
     const u64 RM = HidNpadButton_Right | HidNpadButton_StickLRight | HidNpadButton_R;
 
-    while (running && appletMainLoop()) {
+    while (running && !gQuitRequest && appletMainLoop()) {
         if (deferred) {
             auto f = deferred;
             deferred = nullptr;
