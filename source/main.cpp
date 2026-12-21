@@ -52,7 +52,7 @@ static void addHistory(const std::string& q) {
     if (gHistory.size() > 20) gHistory.resize(20);
 }
 
-#define APP_VERSION_STR "0.10.2"
+#define APP_VERSION_STR "0.10.3"
 static bool gQuitRequest = false;
 
 static bool isFavName(const std::string& n) {
@@ -216,7 +216,7 @@ static void logLine(const char* s) {
 
 // ---------- SDL basics ----------
 static const int SW = 1280, SH = 720;
-static const int VIEW_TOP = 85, VIEW_BOT = 634, X0 = 40, CW = 1176, BTN_H = 54;
+static const int VIEW_TOP = 85, VIEW_BOT = 641, X0 = 40, CW = 1176, BTN_H = 54;
 static const SDL_Color WHITE = {255, 255, 255, 255};
 static const SDL_Color GRAY = {170, 170, 170, 255};
 static const SDL_Color ACCENT = {110, 200, 255, 255};
@@ -862,6 +862,7 @@ static void drawPage(Page& p) {
         Item& it = p.items[i];
         int y = VIEW_TOP + it.y - p.scroll;
         if (it.h == 0 || y + it.h < VIEW_TOP || y > VIEW_BOT) continue;
+        if (it.kind == K_TEXT && i > 0 && p.items[i - 1].kind == K_BUTTON && y + it.h - it.gap > VIEW_BOT) continue;
         if (it.kind == K_TEXT) {
             int wrapW = CW - it.indent - (it.code ? 24 : 0) - (it.bar ? 18 : 0);
             int style = it.bold ? 1 : 0;
@@ -938,7 +939,7 @@ static void drawPage(Page& p) {
     drawText(fit(p.titleFn ? p.titleFn() : p.title, 30, SW - 60 - ew - vw - 60), 30, WHITE, 60, 17);
     drawRect(30, 70, SW - 60, 2, {220, 220, 220, 255});
     drawRect(0, VIEW_BOT + 8, SW, SH - VIEW_BOT, {45, 45, 45, 255});
-    drawRect(30, VIEW_BOT + 20, SW - 60, 2, {220, 220, 220, 255});
+    drawRect(30, VIEW_BOT + 13, SW - 60, 2, {220, 220, 220, 255});
 
     int hx = 40;
     xHint = {0, 0, 0, 0};
@@ -982,11 +983,11 @@ static void drawPage(Page& p) {
     yPill = {0, 0, 0, 0};
     if (currentYAction(p)) {
         std::string label = T("Y  Скачать (релизы)", "Y  Download (releases)");
-        Tex t = getText(label, 22, WHITE, 0, 1);
+        Tex t = getText(label, 22, WHITE);
         int w = t.w + 36;
         yPill = {SW - 40 - w, 664, w, 44};
         fillRound(yPill.x, yPill.y, yPill.w, yPill.h, 12, {80, 80, 80, 255});
-        drawText(label, 22, WHITE, yPill.x + 18, yPill.y + (yPill.h - t.h) / 2, 0, 1);
+        drawText(label, 22, WHITE, yPill.x + 18, yPill.y + (yPill.h - t.h) / 2);
     }
 
     int vh = VIEW_BOT - VIEW_TOP;
