@@ -252,7 +252,13 @@ static brls::AppletFrame* mkFrame(const std::string& title, brls::Box*& box) {
     box->setPadding(10, 40, 10, 40);
     brls::ScrollingFrame* scroll = new brls::ScrollingFrame();
     scroll->setContentView(box);
-    frame->setContentView(scroll);
+    scroll->setGrow(1.0f);
+    brls::Box* root = new brls::Box(brls::Axis::COLUMN);
+    root->addView(scroll);
+    brls::Label* info = mkLabel("+ : выход из программы", 16, false, 4);
+    info->setMarginLeft(40);
+    root->addView(info);
+    frame->setContentView(root);
     return frame;
 }
 
@@ -310,22 +316,29 @@ static void openReleases(const Repo& repo) {
     pushPage(frame);
 }
 
+static void openReadme(const Repo& repo) {
+    brls::Box* box = nullptr;
+    brls::AppletFrame* frame = mkFrame("README: " + repo.name, box);
+    std::string readme, err;
+    if (httpGet("https://api.github.com/repos/" + repo.name + "/readme", readme, err, "Accept: application/vnd.github.raw+json")) {
+        auto parts = chunks(cleanMarkdown(cut(readme, 20000)), 450, 30);
+        if (parts.empty()) parts.push_back("README пустой");
+        for (auto& p : parts) box->addView(mkLabel(p, 17, true, 10));
+    } else {
+        box->addView(mkLabel("README не загружен: " + err, 17, true, 10));
+    }
+    pushPage(frame);
+}
+
 static void openRepo(const Repo& repo) {
     brls::Box* box = nullptr;
     brls::AppletFrame* frame = mkFrame(repo.name, box);
 
     Repo copy = repo;
     box->addView(mkButton("Установить (релизы)", [copy]() { openReleases(copy); }));
-    box->addView(mkLabel("Звёзд: " + std::to_string(repo.stars) + "   Обновлено: " + day(repo.updated), 18, true, 8));
-    box->addView(mkLabel(repo.desc.empty() ? "Нет описания" : repo.desc, 20, true, 14));
-
-    std::string readme, err;
-    if (httpGet("https://api.github.com/repos/" + repo.name + "/readme", readme, err, "Accept: application/vnd.github.raw+json")) {
-        auto parts = chunks(cleanMarkdown(cut(readme, 20000)), 450, 30);
-        for (auto& p : parts) box->addView(mkLabel(p, 17, true, 10));
-    } else {
-        box->addView(mkLabel("README не загружен: " + err, 17, true, 10));
-    }
+    box->addView(mkButton("Читать README", [copy]() { openReadme(copy); }));
+    box->addView(mkLabel("Звёзд: " + std::to_string(repo.stars) + "   Обновлено: " + day(repo.updated), 18, false, 8));
+    box->addView(mkLabel(repo.desc.empty() ? "Нет описания" : cut(repo.desc, 600), 20, false, 14));
     pushPage(frame);
 }
 
@@ -348,6 +361,7 @@ int main(int argc, char* argv[]) {
     curl_global_init(CURL_GLOBAL_DEFAULT);
 
     if (!brls::Application::init()) return EXIT_FAILURE;
+    brls::Application::setGlobalQuit(true);
     brls::Application::createWindow("GH Browser");
 
     brls::Application::pushActivity(new PageActivity(buildRepoView()));
