@@ -52,7 +52,7 @@ static void addHistory(const std::string& q) {
     if (gHistory.size() > 20) gHistory.resize(20);
 }
 
-#define APP_VERSION_STR "0.10.0"
+#define APP_VERSION_STR "0.10.1"
 static bool gQuitRequest = false;
 
 static bool isFavName(const std::string& n) {
@@ -856,6 +856,7 @@ static void drawPage(Page& p) {
     SDL_RenderClear(ren);
 
     SDL_Rect clip = {0, VIEW_TOP, SW, VIEW_BOT - VIEW_TOP};
+    SDL_Rect wide = {0, VIEW_TOP - 8, SW, VIEW_BOT - VIEW_TOP + 16};
     SDL_RenderSetClipRect(ren, &clip);
     for (size_t i = 0; i < p.items.size(); i++) {
         Item& it = p.items[i];
@@ -888,7 +889,11 @@ static void drawPage(Page& p) {
             }
         } else {
             bool foc = (int)i == p.focus;
-            if (foc) fillRound(X0 - 4, y - 4, CW + 8, BTN_H + 8, 16, {60, 160, 255, 255});
+            if (foc) {
+                SDL_RenderSetClipRect(ren, &wide);
+                fillRound(X0 - 4, y - 4, CW + 8, BTN_H + 8, 16, {60, 160, 255, 255});
+                SDL_RenderSetClipRect(ren, &clip);
+            }
             fillRound(X0, y, CW, BTN_H, 12, foc ? SDL_Color{90, 90, 90, 255} : SDL_Color{70, 70, 70, 255});
             if (it.field) {
                 std::string left = "Nintendo Switch + ";
@@ -917,7 +922,7 @@ static void drawPage(Page& p) {
     SDL_RenderSetClipRect(ren, nullptr);
     if (!p.bottomNote.empty()) drawText(fit(p.bottomNote, 16, CW), 16, GRAY, X0, VIEW_BOT - 26);
 
-    drawRect(0, 0, SW, VIEW_TOP - 2, {45, 45, 45, 255});
+    drawRect(0, 0, SW, VIEW_TOP - 8, {45, 45, 45, 255});
     std::string verLabel = std::string("v") + APP_VERSION_STR;
     std::string exitLabel = T("+  Выход", "+  Exit");
     Tex et = getText(exitLabel, 20, WHITE);
@@ -932,7 +937,7 @@ static void drawPage(Page& p) {
     }
     drawText(fit(p.titleFn ? p.titleFn() : p.title, 30, SW - 60 - ew - vw - 60), 30, WHITE, 60, 17);
     drawRect(30, 70, SW - 60, 2, {220, 220, 220, 255});
-    drawRect(0, VIEW_BOT + 2, SW, SH - VIEW_BOT, {45, 45, 45, 255});
+    drawRect(0, VIEW_BOT + 8, SW, SH - VIEW_BOT, {45, 45, 45, 255});
     drawRect(30, VIEW_BOT + 13, SW - 60, 2, {220, 220, 220, 255});
 
     int hx = 40;
