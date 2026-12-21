@@ -1,6 +1,7 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
 #include <map>
+#include <set>
 #include <memory>
 #include <atomic>
 #include <cctype>
@@ -35,6 +36,32 @@ static std::string cut(const std::string& s, size_t max) {
 }
 
 static std::string day(const std::string& iso) { return iso.size() >= 10 ? iso.substr(0, 10) : iso; }
+
+static bool timeOk = false;
+static long long daysFromCivil(int y, unsigned m, unsigned d) {
+    y -= m <= 2;
+    const int era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = (unsigned)(y - era * 400);
+    const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097LL + (long long)doe - 719468;
+}
+static std::string fmtTime(const std::string& iso) {
+    int Y, M, D, h, mi, sec;
+    if (iso.size() < 19 || sscanf(iso.c_str(), "%d-%d-%dT%d:%d:%d", &Y, &M, &D, &h, &mi, &sec) != 6) return day(iso);
+    char b[40];
+    if (timeOk) {
+        u64 ts = (u64)(daysFromCivil(Y, (unsigned)M, (unsigned)D) * 86400LL + h * 3600 + mi * 60 + sec);
+        TimeCalendarTime cal;
+        TimeCalendarAdditionalInfo info;
+        if (R_SUCCEEDED(timeToCalendarTimeWithMyRule(ts, &cal, &info))) {
+            snprintf(b, sizeof(b), "%04d-%02d-%02d %02d:%02d", (int)cal.year, (int)cal.month, (int)cal.day, (int)cal.hour, (int)cal.minute);
+            return b;
+        }
+    }
+    snprintf(b, sizeof(b), "%04d-%02d-%02d %02d:%02d UTC", Y, M, D, h, mi);
+    return b;
+}
 
 static std::string mb(long long b) {
     char t[32];
@@ -386,9 +413,9 @@ static std::vector<std::string> chunks(const std::string& text, size_t maxLen, s
 }
 
 // ---------- GitHub data ----------
-static bool loadRepos(std::vector<Repo>& repos, std::string& err) {
+static bool loadRepos(std::vector<Repo>& repos, std::string& err, int page = 1) {
     std::string body;
-    if (!httpGet("https://api.github.com/search/repositories?q=nintendo+switch&sort=updated&order=desc&per_page=50", body, err)) return false;
+    if (!httpGet("https://api.github.com/search/repositories?q=nintendo+switch&sort=updated&order=desc&per_page=50&page=" + std::to_string(page), body, err)) return false;
     json j = json::parse(body, nullptr, false);
     if (j.is_discarded() || !j.contains("items") || !j["items"].is_array()) { err = "bad JSON"; return false; }
     for (auto& it : j["items"]) {
@@ -449,6 +476,7 @@ struct Page {
     int scroll = 0, focus = -1, contentH = 0;
     std::function<void()> yAction;
     std::shared_ptr<ImgLoader> loader;
+    std::function<bool(struct Page&)> loadMore;
 };
 
 static std::vector<Page*> stackPages;
@@ -527,8 +555,55 @@ static void moveFocus(Page& p, int dir) {
     if (!any) { p.scroll += dir * 90; clampScroll(p); return; }
     int i = p.focus + dir;
     while (i >= 0 && i < (int)p.items.size() && p.items[i].kind != K_BUTTON) i += dir;
-    if (i >= 0 && i < (int)p.items.size()) { p.focus = i; ensureVisible(p); }
-    else { p.scroll += dir * 90; clampScroll(p); }
+    if (i >= 0 && i < (int)p.items.size()) { p.focus = i; ensureVisible(p); return; }
+    if (dir > 0 && p.loadMore) {
+        int old = p.focus;
+        if (p.loadMore(p)) {
+            int j = old + 1;
+            while (j < (int)p.items.size() && p.items[j].kind != K_BUTTON) j++;
+            if (j < (int)p.items.size()) { p.focus = j; ensureVisible(p); return; }
+        }
+    }
+    p.scroll += dir * 90;
+    clampScroll(p);
+}
+
+static void pageMove(Page& p, int dir) {
+    int vh = VIEW_BOT - VIEW_TOP;
+    int step = vh - 50;
+    bool any = false;
+    for (auto& it : p.items) if (it.kind == K_BUTTON) any = true;
+    int mx = std::max(0, p.contentH - vh);
+    if (!any) {
+        if (dir > 0 && p.scroll >= mx && p.loadMore) p.loadMore(p);
+        p.scroll += dir * step;
+        clampScroll(p);
+        return;
+    }
+    auto visibleRange = [&](int& first, int& last) {
+        first = -1; last = -1;
+        for (int i = 0; i < (int)p.items.size(); i++) {
+            if (p.items[i].kind != K_BUTTON) continue;
+            int top = p.items[i].y - p.scroll;
+            if (top >= -2 && top + BTN_H <= vh + 2) { if (first < 0) first = i; last = i; }
+        }
+    };
+    int first, last;
+    visibleRange(first, last);
+    if (dir < 0) {
+        if (first >= 0 && p.focus != first) { p.focus = first; return; }
+        p.scroll -= step;
+        clampScroll(p);
+        visibleRange(first, last);
+        if (first >= 0) p.focus = first;
+    } else {
+        if (last >= 0 && p.focus != last) { p.focus = last; return; }
+        if (p.scroll >= mx && p.loadMore) p.loadMore(p);
+        p.scroll += step;
+        clampScroll(p);
+        visibleRange(first, last);
+        if (last >= 0) p.focus = last;
+    }
 }
 
 static std::function<void()> currentYAction(Page& p) {
@@ -643,8 +718,8 @@ static void drawPage(Page& p) {
     drawRect(30, VIEW_BOT + 4, SW - 60, 2, {220, 220, 220, 255});
 
     int hx = 40;
-    const char* hints[3] = {"A Открыть", "B Назад", "+ Выход"};
-    for (int i = 0; i < 3; i++) {
+    std::string hints[4] = {"A Открыть", stackPages.size() == 1 ? "B Обновить" : "B Назад", "L/R Страница", "+ Выход"};
+    for (int i = 0; i < 4; i++) {
         Tex t = getText(hints[i], 20, WHITE);
         drawText(hints[i], 20, WHITE, hx, 678);
         hx += t.w + 36;
@@ -935,19 +1010,49 @@ static void openReadme(const Repo& repo) {
     pushPage(p);
 }
 
+struct RepoState {
+    int nextPage = 2;
+    bool more = true;
+    std::set<std::string> seen;
+};
+
+static void appendRepos(Page& p, const std::vector<Repo>& repos, RepoState& st) {
+    for (auto& r : repos) {
+        if (!st.seen.insert(r.name).second) continue;
+        Repo copy = r;
+        Item& b = addButton(p, r.name, fmtTime(r.updated), [copy]() { openReadme(copy); });
+        b.yAction = [copy]() { openReleases(copy); };
+        if (!r.desc.empty()) addText(p, cut(r.desc, 200), 17, GRAY, 12);
+    }
+}
+
 static Page* buildRepoPage() {
     drawMessage("Поиск на GitHub...");
     Page* p = new Page();
     p->title = "GitHub: Nintendo Switch (по дате обновления)";
+    auto st = std::make_shared<RepoState>();
     std::vector<Repo> repos;
     std::string err;
-    if (!loadRepos(repos, err)) addText(*p, "Не удалось загрузить список: " + err + "\nПерезапусти приложение", 22, WHITE, 10);
-    for (auto& r : repos) {
-        Repo copy = r;
-        Item& b = addButton(*p, r.name, day(r.updated), [copy]() { openReadme(copy); });
-        b.yAction = [copy]() { openReleases(copy); };
-        if (!r.desc.empty()) addText(*p, cut(r.desc, 200), 17, GRAY, 12);
+    if (!loadRepos(repos, err, 1)) {
+        st->more = false;
+        addText(*p, "Не удалось загрузить список: " + err + "\nНажми B, чтобы повторить", 22, WHITE, 10);
+    } else if (repos.size() < 50) {
+        st->more = false;
     }
+    appendRepos(*p, repos, *st);
+    p->loadMore = [st](Page& pg) -> bool {
+        if (!st->more) { toast("Больше репозиториев нет"); return false; }
+        drawMessage("Загрузка ещё репозиториев...");
+        std::vector<Repo> more;
+        std::string e;
+        if (!loadRepos(more, e, st->nextPage)) { toast("Ошибка загрузки: " + e); return false; }
+        st->nextPage++;
+        if (more.size() < 50 || st->nextPage > 20) st->more = false;
+        size_t before = pg.items.size();
+        appendRepos(pg, more, *st);
+        computeLayout(pg);
+        return pg.items.size() > before;
+    };
     layoutPage(*p);
     return p;
 }
@@ -977,6 +1082,7 @@ static int runApp() {
     curl_global_init(CURL_GLOBAL_DEFAULT);
     logLine("net ok");
     plInitialize(PlServiceType_User);
+    timeOk = R_SUCCEEDED(timeInitialize());
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&pad);
     logLine("pl/pad ok");
@@ -1002,7 +1108,12 @@ static int runApp() {
     bool running = true;
     bool touching = false, dragged = false, sbDrag = false;
     float startY = 0, lastY = 0;
-    Uint32 holdStart = 0, lastRep = 0;
+    Uint32 holdStart = 0, lastRep = 0, holdStart2 = 0, lastRep2 = 0;
+    float vel = 0, accum = 0;
+    Uint32 lastFrame = SDL_GetTicks(), lastMoveT = 0;
+    Page* lastPg = nullptr;
+    const u64 LM = HidNpadButton_Left | HidNpadButton_StickLLeft | HidNpadButton_L;
+    const u64 RM = HidNpadButton_Right | HidNpadButton_StickLRight | HidNpadButton_R;
 
     while (running && appletMainLoop()) {
         padUpdate(&pad);
@@ -1017,6 +1128,14 @@ static int runApp() {
             stackPages.pop_back();
             continue;
         }
+        if ((down & HidNpadButton_B) && stackPages.size() == 1) {
+            drawMessage("Обновление списка...");
+            Page* np = buildRepoPage();
+            delete stackPages[0];
+            stackPages[0] = np;
+            vel = 0;
+            continue;
+        }
         if (down & HidNpadButton_Y) {
             auto act = currentYAction(p);
             if (act) { act(); continue; }
@@ -1029,8 +1148,12 @@ static int runApp() {
         else if ((held & HidNpadButton_AnyDown) && now - holdStart > 350 && now - lastRep > 90) { dir = 1; lastRep = now; }
         if (dir) moveFocus(p, dir);
 
-        if (down & HidNpadButton_L) { p.scroll -= 500; clampScroll(p); }
-        if (down & HidNpadButton_R) { p.scroll += 500; clampScroll(p); }
+        int pdir = 0;
+        if (down & LM) { pdir = -1; holdStart2 = lastRep2 = now; }
+        else if (down & RM) { pdir = 1; holdStart2 = lastRep2 = now; }
+        else if ((held & LM) && now - holdStart2 > 400 && now - lastRep2 > 180) { pdir = -1; lastRep2 = now; }
+        else if ((held & RM) && now - holdStart2 > 400 && now - lastRep2 > 180) { pdir = 1; lastRep2 = now; }
+        if (pdir) pageMove(p, pdir);
         HidAnalogStickState rs = padGetStickPos(&pad, 1);
         if (std::abs(rs.y) > 6000) { p.scroll -= (int)(rs.y / 32767.0 * 22); clampScroll(p); }
 
@@ -1046,6 +1169,7 @@ static int runApp() {
                 touching = true; dragged = false;
                 float x = e.tfinger.x * SW, y = e.tfinger.y * SH;
                 startY = lastY = y;
+                vel = 0; accum = 0; lastMoveT = SDL_GetTicks();
                 sbDrag = x > 1225 && y > VIEW_TOP && y < VIEW_BOT;
             } else if (e.type == SDL_FINGERMOTION && touching) {
                 float y = e.tfinger.y * SH;
@@ -1056,16 +1180,48 @@ static int runApp() {
                     clampScroll(p);
                 } else {
                     if (!dragged && std::fabs(y - startY) > 14) dragged = true;
-                    if (dragged) { p.scroll -= (int)(y - lastY); clampScroll(p); }
+                    if (dragged) {
+                        p.scroll -= (int)(y - lastY);
+                        clampScroll(p);
+                        Uint32 tn = SDL_GetTicks();
+                        float inst = (y - lastY) / (float)std::max<Uint32>(1, tn - lastMoveT);
+                        vel = 0.5f * vel + 0.5f * inst;
+                        if (vel > 6.0f) vel = 6.0f;
+                        if (vel < -6.0f) vel = -6.0f;
+                        lastMoveT = tn;
+                    }
                     lastY = y;
                 }
             } else if (e.type == SDL_FINGERUP && touching) {
                 touching = false;
+                if (sbDrag || !dragged || SDL_GetTicks() - lastMoveT > 100) vel = 0;
                 if (!dragged && !sbDrag) tapAt(p, (int)(e.tfinger.x * SW), (int)(e.tfinger.y * SH));
                 break;
             }
         }
         if (stackPages.empty()) break;
+        {
+            Uint32 nf = SDL_GetTicks();
+            float dt = (float)(nf - lastFrame);
+            lastFrame = nf;
+            if (dt > 50) dt = 50;
+            Page* cur = stackPages.back();
+            if (cur != lastPg) { vel = 0; accum = 0; lastPg = cur; }
+            if (!touching && std::fabs(vel) > 0.03f) {
+                accum -= vel * dt;
+                int whole = (int)accum;
+                if (whole != 0) {
+                    accum -= whole;
+                    int old = cur->scroll;
+                    cur->scroll += whole;
+                    clampScroll(*cur);
+                    if (cur->scroll == old) vel = 0;
+                }
+                vel *= expf(-dt / 350.0f);
+            } else if (!touching) {
+                vel = 0;
+            }
+        }
         pollImages(*stackPages.back());
         drawPage(*stackPages.back());
         SDL_Delay(4);
@@ -1081,6 +1237,7 @@ static int runApp() {
     SDL_DestroyWindow(win);
     SDL_Quit();
     plExit();
+    if (timeOk) timeExit();
     curl_global_cleanup();
     socketExit();
     logLine("exit ok");
