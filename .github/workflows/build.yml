@@ -9,17 +9,11 @@ jobs:
       - name: Dependencies
         run: |
           dkp-pacman -Sy --noconfirm || true
-          for p in switch-curl switch-mbedtls switch-zlib switch-glm switch-freetype switch-libpng switch-bzip2 switch-glfw switch-mesa switch-libdrm_nouveau deko3d uam; do
+          for p in switch-pkg-config switch-sdl2 switch-sdl2_ttf switch-freetype switch-harfbuzz switch-libpng switch-bzip2 switch-zlib switch-curl switch-mbedtls; do
             dkp-pacman -S --noconfirm --needed $p || echo "SKIPPED $p"
           done
           mkdir -p include/nlohmann
           curl -L -o include/nlohmann/json.hpp https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp
-      - name: Borealis
-        run: |
-          git clone --recursive --depth 1 https://github.com/natinusala/borealis.git borealis
-          cp -r borealis/resources resources
-          sed -i '1i #include <optional>' borealis/library/lib/extern/nanovg-deko3d/include/nanovg/dk_renderer.hpp
-          sed -i 's/swkbdConfigSetStringLenMaxExt/swkbdConfigSetStringLenMax/g' borealis/library/lib/platforms/switch/swkbd.cpp
       - name: Build
         run: make -j2
       - uses: actions/upload-artifact@v4
