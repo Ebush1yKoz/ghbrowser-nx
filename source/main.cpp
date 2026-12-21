@@ -2,6 +2,9 @@
 #include <SDL2/SDL_ttf.h>
 #include <map>
 #include <set>
+#include <dirent.h>
+#include <cstring>
+#include <algorithm>
 #include <memory>
 #include <atomic>
 #include <cctype>
@@ -36,6 +39,60 @@ static std::string cut(const std::string& s, size_t max) {
 }
 
 static std::string day(const std::string& iso) { return iso.size() >= 10 ? iso.substr(0, 10) : iso; }
+
+static int gLang = 0;  // 0 = ru, 1 = en
+static std::string T(const char* ru, const char* en) { return gLang == 0 ? std::string(ru) : std::string(en); }
+
+struct Settings { std::string dir = "sdmc:/switch"; };
+static Settings gSet;
+static const char* SETTINGS_FILE = "sdmc:/switch/ghbrowser/settings.json";
+
+static void mkdirs(const std::string& path) {
+    size_t start = path.find(":/");
+    start = start == std::string::npos ? 0 : start + 2;
+    for (size_t i = start; i <= path.size(); i++) {
+        if (i == path.size() || path[i] == '/') {
+            std::string sub = path.substr(0, i);
+            if (!sub.empty()) mkdir(sub.c_str(), 0777);
+        }
+    }
+}
+
+static std::string joinPath(const std::string& a, const std::string& b) {
+    if (!a.empty() && a.back() == '/') return a + b;
+    return a + "/" + b;
+}
+
+static bool saveSettings() {
+    mkdirs("sdmc:/switch/ghbrowser");
+    json j;
+    j["language"] = gLang == 0 ? "ru" : "en";
+    j["download_dir"] = gSet.dir;
+    FILE* f = fopen(SETTINGS_FILE, "w");
+    if (!f) return false;
+    std::string d = j.dump(2);
+    size_t n = fwrite(d.data(), 1, d.size(), f);
+    fclose(f);
+    return n == d.size();
+}
+
+static bool loadSettings() {
+    FILE* f = fopen(SETTINGS_FILE, "r");
+    if (!f) return false;
+    std::string d;
+    char buf[1024];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) d.append(buf, n);
+    fclose(f);
+    json j = json::parse(d, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) return false;
+    std::string l = S(j, "language");
+    if (l == "ru") gLang = 0;
+    else if (l == "en") gLang = 1;
+    std::string dir = S(j, "download_dir");
+    if (!dir.empty()) gSet.dir = dir;
+    return true;
+}
 
 static bool timeOk = false;
 static long long daysFromCivil(int y, unsigned m, unsigned d) {
@@ -175,7 +232,7 @@ static void drawMessage(const std::string& msg) {
 static void drawProgress(const std::string& name, curl_off_t dn, curl_off_t dt) {
     SDL_SetRenderDrawColor(ren, 45, 45, 45, 255);
     SDL_RenderClear(ren);
-    drawText("Скачивание", 30, WHITE, 60, 200);
+    drawText(T("Скачивание", "Downloading"), 30, WHITE, 60, 200);
     drawText(fit(name, 22, 1100), 22, ACCENT, 60, 260);
     drawRect(60, 330, 1160, 36, {80, 80, 80, 255});
     double frac = dt > 0 ? (double)dn / (double)dt : 0.0;
@@ -184,7 +241,7 @@ static void drawProgress(const std::string& name, curl_off_t dn, curl_off_t dt) 
     if (dt > 0) snprintf(b, sizeof(b), "%d%%   %.2f / %.2f MB", (int)(frac * 100), dn / 1048576.0, dt / 1048576.0);
     else snprintf(b, sizeof(b), "%.2f MB", dn / 1048576.0);
     drawText(b, 22, WHITE, 60, 385);
-    drawText("B: отмена", 20, GRAY, 60, 440);
+    drawText(T("B: отмена", "B: cancel"), 20, GRAY, 60, 440);
     SDL_RenderPresent(ren);
 }
 
@@ -314,10 +371,10 @@ struct ImgLoader {
 };
 
 static bool downloadFile(const std::string& url, const std::string& fname, std::string& err, DlCtx* ctx) {
-    mkdir("sdmc:/downloads", 0777);
-    std::string path = "sdmc:/downloads/" + fname;
+    mkdirs(gSet.dir);
+    std::string path = joinPath(gSet.dir, fname);
     FILE* f = fopen(path.c_str(), "wb");
-    if (!f) { err = "не открыть файл " + path; return false; }
+    if (!f) { err = T("не удалось открыть файл ", "cannot open file ") + path; return false; }
     static char buf[256 * 1024];
     setvbuf(f, buf, _IOFBF, sizeof(buf));
     CURL* c = curl_easy_init();
@@ -332,7 +389,7 @@ static bool downloadFile(const std::string& url, const std::string& fname, std::
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_cleanup(c);
     fclose(f);
-    if (rc == CURLE_ABORTED_BY_CALLBACK) { err = "отменено"; remove(path.c_str()); return false; }
+    if (rc == CURLE_ABORTED_BY_CALLBACK) { err = T("отменено", "cancelled"); remove(path.c_str()); return false; }
     if (rc != CURLE_OK) { err = curl_easy_strerror(rc); remove(path.c_str()); return false; }
     if (code != 200) { err = "HTTP " + std::to_string(code); remove(path.c_str()); return false; }
     return true;
@@ -477,14 +534,16 @@ struct Page {
     std::function<void()> yAction;
     std::shared_ptr<ImgLoader> loader;
     std::function<bool(struct Page&)> loadMore;
+    std::function<std::string()> titleFn;
 };
 
 static std::vector<Page*> stackPages;
 static std::string toastText;
 static Uint32 toastUntil = 0;
 static SDL_Rect yPill = {0, 0, 0, 0};
+static SDL_Rect xHint = {0, 0, 0, 0};
 static long long imgBytes = 0;
-static void toast(const std::string& s) { toastText = s; toastUntil = SDL_GetTicks() + 4000; }
+static void toast(const std::string& s) { toastText = cut(s, 220); toastUntil = SDL_GetTicks() + 4000; }
 
 static Item& pushItem(Page& p, Kind k) {
     p.items.emplace_back();
@@ -686,7 +745,7 @@ static void drawPage(Page& p) {
                 SDL_Rect r = {X0 + (CW - s->w) / 2, y + 6, s->w, s->h};
                 SDL_RenderCopy(ren, s->tex, nullptr, &r);
             } else {
-                drawText("загрузка изображения...", 16, GRAY, X0, y + 4);
+                drawText(T("загрузка изображения...", "loading image..."), 16, GRAY, X0, y + 4);
             }
         } else {
             bool foc = (int)i == p.focus;
@@ -712,21 +771,29 @@ static void drawPage(Page& p) {
     SDL_RenderSetClipRect(ren, nullptr);
 
     drawRect(0, 0, SW, VIEW_TOP - 6, {45, 45, 45, 255});
-    drawText(fit(p.title, 30, SW - 120), 30, WHITE, 60, 22);
+    drawText(fit(p.titleFn ? p.titleFn() : p.title, 30, SW - 120), 30, WHITE, 60, 22);
     drawRect(30, VIEW_TOP - 4, SW - 60, 2, {220, 220, 220, 255});
     drawRect(0, VIEW_BOT + 2, SW, SH - VIEW_BOT, {45, 45, 45, 255});
     drawRect(30, VIEW_BOT + 4, SW - 60, 2, {220, 220, 220, 255});
 
     int hx = 40;
-    std::string hints[4] = {"A Открыть", stackPages.size() == 1 ? "B Обновить" : "B Назад", "L/R Страница", "+ Выход"};
-    for (int i = 0; i < 4; i++) {
+    xHint = {0, 0, 0, 0};
+    bool mainPg = stackPages.size() == 1;
+    std::vector<std::string> hints;
+    hints.push_back(T("A Открыть", "A Open"));
+    hints.push_back(mainPg ? T("B Обновить", "B Refresh") : T("B Назад", "B Back"));
+    hints.push_back(T("L/R Страница", "L/R Page"));
+    if (mainPg) hints.push_back(T("X Настройки", "X Settings"));
+    hints.push_back(T("+ Выход", "+ Exit"));
+    for (size_t i = 0; i < hints.size(); i++) {
         Tex t = getText(hints[i], 20, WHITE);
         drawText(hints[i], 20, WHITE, hx, 678);
+        if (mainPg && hints[i].rfind("X ", 0) == 0) xHint = {hx - 8, 668, t.w + 16, 36};
         hx += t.w + 36;
     }
     yPill = {0, 0, 0, 0};
     if (currentYAction(p)) {
-        std::string label = "Y  Скачать (релизы)";
+        std::string label = T("Y  Скачать (релизы)", "Y  Download (releases)");
         Tex t = getText(label, 22, WHITE, 0, 1);
         int w = t.w + 36;
         yPill = {SW - 40 - w, 664, w, 44};
@@ -746,10 +813,11 @@ static void drawPage(Page& p) {
     }
 
     if (SDL_GetTicks() < toastUntil) {
-        std::string tt = fit(toastText, 22, 1100);
-        Tex t = getText(tt, 22, WHITE);
-        drawRect((SW - t.w) / 2 - 20, 590, t.w + 40, 44, {20, 20, 20, 235});
-        drawText(tt, 22, WHITE, (SW - t.w) / 2, 596);
+        Tex t = getText(toastText, 44, WHITE, 1100);
+        int bw = t.w + 50, bh = t.h + 30;
+        int bx = (SW - bw) / 2, by = VIEW_BOT - bh - 20;
+        drawRect(bx, by, bw, bh, {20, 20, 20, 240});
+        drawText(toastText, 44, WHITE, bx + 25, by + 15, 1100);
     }
     SDL_RenderPresent(ren);
 }
@@ -954,36 +1022,36 @@ static void doDownload(const Asset& a) {
     DlCtx ctx = {a.name};
     drawProgress(a.name, 0, 0);
     std::string err;
-    if (downloadFile(a.url, a.name, err, &ctx)) toast("Готово: sdmc:/downloads/" + a.name);
-    else toast("Ошибка: " + err);
+    if (downloadFile(a.url, a.name, err, &ctx)) toast(T("Готово: ", "Done: ") + joinPath(gSet.dir, a.name));
+    else toast(T("Ошибка: ", "Error: ") + err);
 }
 
 static void openRelease(const Release& rel) {
     Page* p = new Page();
     p->title = rel.tag + (rel.name.empty() || rel.name == rel.tag ? "" : " - " + rel.name);
-    addText(*p, "Файлы (нажми A или коснись, чтобы скачать в sdmc:/downloads)", 20, ACCENT, 10);
+    addText(*p, T("Файлы (A или касание: скачать в ", "Files (A or tap: download to ") + gSet.dir + ")", 20, ACCENT, 10);
     for (auto& as : rel.assets) {
         Asset copy = as;
-        addButton(*p, as.name + "  (" + mb(as.size) + ")", "Скачать", [copy]() { doDownload(copy); });
+        addButton(*p, as.name + "  (" + mb(as.size) + ")", T("Скачать", "Download"), [copy]() { doDownload(copy); });
     }
-    if (rel.assets.empty()) addText(*p, "Файлов в релизе нет", 20, WHITE, 10);
-    addText(*p, "Что нового  (" + day(rel.date) + ")", 24, ACCENT, 10);
-    buildMarkdown(*p, rel.body.empty() ? "Описание релиза отсутствует" : rel.body, "", nullptr);
+    if (rel.assets.empty()) addText(*p, T("Файлов в релизе нет", "No files in this release"), 20, WHITE, 10);
+    addText(*p, T("Что нового", "What's new") + "  (" + day(rel.date) + ")", 24, ACCENT, 10);
+    buildMarkdown(*p, rel.body.empty() ? T("Описание релиза отсутствует", "No release notes") : rel.body, "", nullptr);
     pushPage(p);
 }
 
 static void openReleases(const Repo& repo) {
-    drawMessage("Загрузка релизов...");
+    drawMessage(T("Загрузка релизов...", "Loading releases..."));
     std::vector<Release> rels;
     std::string err;
-    if (!loadReleases(repo.name, rels, err)) { toast("Ошибка загрузки релизов: " + err); return; }
-    if (rels.empty()) { toast("У проекта нет релизов"); return; }
+    if (!loadReleases(repo.name, rels, err)) { toast(T("Ошибка загрузки релизов: ", "Failed to load releases: ") + err); return; }
+    if (rels.empty()) { toast(T("У проекта нет релизов", "This project has no releases")); return; }
     Page* p = new Page();
-    p->title = "Релизы: " + repo.name;
+    p->title = T("Релизы: ", "Releases: ") + repo.name;
     for (auto& r : rels) {
         Release copy = r;
         addButton(*p, r.tag + (r.name.empty() || r.name == r.tag ? "" : "   " + r.name), day(r.date), [copy]() { openRelease(copy); });
-        std::string info = "Файлов: " + std::to_string(r.assets.size());
+        std::string info = T("Файлов: ", "Files: ") + std::to_string(r.assets.size());
         std::string notes = cut(cleanMarkdown(r.body), 160);
         if (!notes.empty()) info += "  |  " + notes;
         addText(*p, info, 17, GRAY, 12);
@@ -992,7 +1060,7 @@ static void openReleases(const Repo& repo) {
 }
 
 static void openReadme(const Repo& repo) {
-    drawMessage("Загрузка README...");
+    drawMessage(T("Загрузка README...", "Loading README..."));
     Page* p = new Page();
     p->title = repo.name;
     Repo copy = repo;
@@ -1001,11 +1069,11 @@ static void openReadme(const Repo& repo) {
     if (httpGet("https://api.github.com/repos/" + repo.name + "/readme", md, err, "Accept: application/vnd.github.raw+json")) {
         p->loader = std::make_shared<ImgLoader>();
         buildMarkdown(*p, cut(md, 60000), repo.name, p->loader.get());
-        if (p->items.empty()) addText(*p, "README пустой", 22, WHITE, 10);
+        if (p->items.empty()) addText(*p, T("README пустой", "README is empty"), 22, WHITE, 10);
         p->loader->start();
     } else {
-        addText(*p, "README не загружен: " + err, 22, WHITE, 10);
-        addText(*p, "Нажми Y, чтобы открыть релизы проекта.", 20, ACCENT, 10);
+        addText(*p, T("README не загружен: ", "README not loaded: ") + err, 22, WHITE, 10);
+        addText(*p, T("Нажми Y, чтобы открыть релизы проекта.", "Press Y to open this project's releases."), 20, ACCENT, 10);
     }
     pushPage(p);
 }
@@ -1027,25 +1095,25 @@ static void appendRepos(Page& p, const std::vector<Repo>& repos, RepoState& st) 
 }
 
 static Page* buildRepoPage() {
-    drawMessage("Поиск на GitHub...");
+    drawMessage(T("Поиск на GitHub...", "Searching GitHub..."));
     Page* p = new Page();
-    p->title = "GitHub: Nintendo Switch (по дате обновления)";
+    p->titleFn = []() { return T("GitHub: Nintendo Switch (по дате обновления)", "GitHub: Nintendo Switch (by last update)"); };
     auto st = std::make_shared<RepoState>();
     std::vector<Repo> repos;
     std::string err;
     if (!loadRepos(repos, err, 1)) {
         st->more = false;
-        addText(*p, "Не удалось загрузить список: " + err + "\nНажми B, чтобы повторить", 22, WHITE, 10);
+        addText(*p, T("Не удалось загрузить список: ", "Failed to load list: ") + err + T("\nНажми B, чтобы повторить", "\nPress B to retry"), 22, WHITE, 10);
     } else if (repos.size() < 50) {
         st->more = false;
     }
     appendRepos(*p, repos, *st);
     p->loadMore = [st](Page& pg) -> bool {
-        if (!st->more) { toast("Больше репозиториев нет"); return false; }
-        drawMessage("Загрузка ещё репозиториев...");
+        if (!st->more) { toast(T("Больше репозиториев нет", "No more repositories")); return false; }
+        drawMessage(T("Загрузка ещё репозиториев...", "Loading more repositories..."));
         std::vector<Repo> more;
         std::string e;
-        if (!loadRepos(more, e, st->nextPage)) { toast("Ошибка загрузки: " + e); return false; }
+        if (!loadRepos(more, e, st->nextPage)) { toast(T("Ошибка загрузки: ", "Load error: ") + e); return false; }
         st->nextPage++;
         if (more.size() < 50 || st->nextPage > 20) st->more = false;
         size_t before = pg.items.size();
@@ -1057,7 +1125,96 @@ static Page* buildRepoPage() {
     return p;
 }
 
+static std::function<void()> deferred;
+
+static void persist() {
+    if (saveSettings()) toast(T("Настройки сохранены", "Settings saved"));
+    else toast(T("Не удалось сохранить настройки", "Failed to save settings"));
+}
+
+static void replaceTop(Page* np) {
+    delete stackPages.back();
+    stackPages.back() = np;
+}
+
+static std::string parentPath(const std::string& path) {
+    std::string p = path;
+    while (p.size() > 6 && p.back() == '/') p.pop_back();
+    size_t i = p.find_last_of('/');
+    if (i == std::string::npos || i < 6) return "sdmc:/";
+    return p.substr(0, i);
+}
+
+static Page* buildSettingsPage();
+
+static Page* buildDirPage(const std::string& cur) {
+    Page* p = new Page();
+    p->title = T("Выбор папки: ", "Choose folder: ") + cur;
+    addButton(*p, T("[ Выбрать эту папку ]", "[ Select this folder ]"), "", [cur]() {
+        deferred = [cur]() {
+            gSet.dir = cur;
+            persist();
+            delete stackPages.back();
+            stackPages.pop_back();
+            replaceTop(buildSettingsPage());
+        };
+    });
+    if (cur != "sdmc:/") {
+        addButton(*p, T(".. (на уровень выше)", ".. (up one level)"), "", [cur]() {
+            std::string par = parentPath(cur);
+            deferred = [par]() { replaceTop(buildDirPage(par)); };
+        });
+    }
+    std::vector<std::string> names;
+    DIR* d = opendir(cur.c_str());
+    if (d) {
+        struct dirent* e;
+        while ((e = readdir(d)) != nullptr) {
+            std::string n = e->d_name;
+            if (n == "." || n == "..") continue;
+            if (e->d_type == DT_DIR) names.push_back(n);
+        }
+        closedir(d);
+    }
+    std::sort(names.begin(), names.end(), [](const std::string& a, const std::string& b) {
+        std::string x = a, y = b;
+        for (auto& c : x) c = (char)tolower((unsigned char)c);
+        for (auto& c : y) c = (char)tolower((unsigned char)c);
+        return x < y;
+    });
+    for (auto& n : names) {
+        std::string nx = joinPath(cur, n);
+        addButton(*p, n + "/", "", [nx]() { deferred = [nx]() { replaceTop(buildDirPage(nx)); }; });
+    }
+    if (names.empty()) addText(*p, T("(нет вложенных папок)", "(no subfolders)"), 20, GRAY, 10);
+    layoutPage(*p);
+    return p;
+}
+
+static Page* buildSettingsPage() {
+    Page* p = new Page();
+    p->titleFn = []() { return T("Настройки", "Settings"); };
+    addText(*p, T("Язык приложения", "Application language"), 20, ACCENT, 8);
+    addButton(*p, T("Язык: ", "Language: ") + std::string(gLang == 0 ? "Русский" : "English"), T("Изменить", "Change"), []() {
+        deferred = []() {
+            gLang = gLang == 0 ? 1 : 0;
+            persist();
+            replaceTop(buildSettingsPage());
+        };
+    });
+    addText(*p, T("Каталог для сохранения файлов", "Download directory"), 20, ACCENT, 8);
+    addButton(*p, gSet.dir, T("Изменить", "Change"), []() {
+        deferred = []() { pushPage(buildDirPage(gSet.dir)); };
+    });
+    layoutPage(*p);
+    return p;
+}
+
 static void tapAt(Page& p, int x, int y) {
+    if (xHint.w > 0 && stackPages.size() == 1 && x >= xHint.x && x < xHint.x + xHint.w && y >= xHint.y && y < xHint.y + xHint.h) {
+        deferred = []() { pushPage(buildSettingsPage()); };
+        return;
+    }
     if (yPill.w > 0 && x >= yPill.x && x < yPill.x + yPill.w && y >= yPill.y && y < yPill.y + yPill.h) {
         auto act = currentYAction(p);
         if (act) act();
@@ -1086,6 +1243,18 @@ static int runApp() {
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&pad);
     logLine("pl/pad ok");
+    gLang = 1;
+    if (R_SUCCEEDED(setInitialize())) {
+        u64 code = 0;
+        if (R_SUCCEEDED(setGetSystemLanguage(&code))) {
+            char lb[9] = {0};
+            memcpy(lb, &code, 8);
+            if (strncmp(lb, "ru", 2) == 0) gLang = 0;
+        }
+        setExit();
+    }
+    loadSettings();
+    logLine("settings ok");
 
     if (SDL_Init(SDL_INIT_VIDEO) != 0) { logLine("SDL_Init failed"); return 1; }
     logLine("sdl ok");
@@ -1110,12 +1279,20 @@ static int runApp() {
     float startY = 0, lastY = 0;
     Uint32 holdStart = 0, lastRep = 0, holdStart2 = 0, lastRep2 = 0;
     float vel = 0, accum = 0;
+    int overscroll = 0;
+    bool overFired = false;
     Uint32 lastFrame = SDL_GetTicks(), lastMoveT = 0;
     Page* lastPg = nullptr;
     const u64 LM = HidNpadButton_Left | HidNpadButton_StickLLeft | HidNpadButton_L;
     const u64 RM = HidNpadButton_Right | HidNpadButton_StickLRight | HidNpadButton_R;
 
     while (running && appletMainLoop()) {
+        if (deferred) {
+            auto f = deferred;
+            deferred = nullptr;
+            f();
+            continue;
+        }
         padUpdate(&pad);
         u64 down = padGetButtonsDown(&pad);
         u64 held = padGetButtons(&pad);
@@ -1129,11 +1306,15 @@ static int runApp() {
             continue;
         }
         if ((down & HidNpadButton_B) && stackPages.size() == 1) {
-            drawMessage("Обновление списка...");
+            drawMessage(T("Обновление списка...", "Refreshing list..."));
             Page* np = buildRepoPage();
             delete stackPages[0];
             stackPages[0] = np;
             vel = 0;
+            continue;
+        }
+        if ((down & HidNpadButton_X) && stackPages.size() == 1) {
+            pushPage(buildSettingsPage());
             continue;
         }
         if (down & HidNpadButton_Y) {
@@ -1169,7 +1350,7 @@ static int runApp() {
                 touching = true; dragged = false;
                 float x = e.tfinger.x * SW, y = e.tfinger.y * SH;
                 startY = lastY = y;
-                vel = 0; accum = 0; lastMoveT = SDL_GetTicks();
+                vel = 0; accum = 0; lastMoveT = SDL_GetTicks(); overscroll = 0; overFired = false;
                 sbDrag = x > 1225 && y > VIEW_TOP && y < VIEW_BOT;
             } else if (e.type == SDL_FINGERMOTION && touching) {
                 float y = e.tfinger.y * SH;
@@ -1181,7 +1362,15 @@ static int runApp() {
                 } else {
                     if (!dragged && std::fabs(y - startY) > 14) dragged = true;
                     if (dragged) {
-                        p.scroll -= (int)(y - lastY);
+                        int mxs = std::max(0, p.contentH - (VIEW_BOT - VIEW_TOP));
+                        int want = p.scroll - (int)(y - lastY);
+                        if (want > mxs && p.loadMore) {
+                            overscroll += want - mxs;
+                            if (overscroll > 70 && !overFired) { overFired = true; p.loadMore(p); }
+                        } else if (want < mxs) {
+                            overscroll = 0;
+                        }
+                        p.scroll = want;
                         clampScroll(p);
                         Uint32 tn = SDL_GetTicks();
                         float inst = (y - lastY) / (float)std::max<Uint32>(1, tn - lastMoveT);
