@@ -52,7 +52,7 @@ static void addHistory(const std::string& q) {
     if (gHistory.size() > 20) gHistory.resize(20);
 }
 
-#define APP_VERSION_STR "0.10.1"
+#define APP_VERSION_STR "0.10.2"
 static bool gQuitRequest = false;
 
 static bool isFavName(const std::string& n) {
@@ -216,7 +216,7 @@ static void logLine(const char* s) {
 
 // ---------- SDL basics ----------
 static const int SW = 1280, SH = 720;
-static const int VIEW_TOP = 85, VIEW_BOT = 641, X0 = 40, CW = 1176, BTN_H = 54;
+static const int VIEW_TOP = 85, VIEW_BOT = 634, X0 = 40, CW = 1176, BTN_H = 54;
 static const SDL_Color WHITE = {255, 255, 255, 255};
 static const SDL_Color GRAY = {170, 170, 170, 255};
 static const SDL_Color ACCENT = {110, 200, 255, 255};
@@ -938,7 +938,7 @@ static void drawPage(Page& p) {
     drawText(fit(p.titleFn ? p.titleFn() : p.title, 30, SW - 60 - ew - vw - 60), 30, WHITE, 60, 17);
     drawRect(30, 70, SW - 60, 2, {220, 220, 220, 255});
     drawRect(0, VIEW_BOT + 8, SW, SH - VIEW_BOT, {45, 45, 45, 255});
-    drawRect(30, VIEW_BOT + 13, SW - 60, 2, {220, 220, 220, 255});
+    drawRect(30, VIEW_BOT + 20, SW - 60, 2, {220, 220, 220, 255});
 
     int hx = 40;
     xHint = {0, 0, 0, 0};
@@ -982,12 +982,11 @@ static void drawPage(Page& p) {
     yPill = {0, 0, 0, 0};
     if (currentYAction(p)) {
         std::string label = T("Y  Скачать (релизы)", "Y  Download (releases)");
-        SDL_Color dark = {40, 40, 40, 255};
-        Tex t = getText(label, 22, dark, 0, 1);
+        Tex t = getText(label, 22, WHITE, 0, 1);
         int w = t.w + 36;
         yPill = {SW - 40 - w, 664, w, 44};
-        fillRound(yPill.x, yPill.y, yPill.w, yPill.h, 22, {205, 205, 205, 255});
-        drawText(label, 22, dark, yPill.x + 18, yPill.y + (yPill.h - t.h) / 2, 0, 1);
+        fillRound(yPill.x, yPill.y, yPill.w, yPill.h, 12, {80, 80, 80, 255});
+        drawText(label, 22, WHITE, yPill.x + 18, yPill.y + (yPill.h - t.h) / 2, 0, 1);
     }
 
     int vh = VIEW_BOT - VIEW_TOP;
@@ -1563,6 +1562,8 @@ static Page* buildSettingsPage() {
         t.size = 28; t.bold = true; t.gap = 6;
     }
     addText(*p, std::string("v") + APP_VERSION_STR, 18, GRAY, 10);
+    addText(*p, T("Репозиторий на GitHub:", "GitHub repository:"), 18, GRAY, 2);
+    addText(*p, "https://github.com/Ebush1yKoz/ghbrowser-nx", 22, {110, 175, 255, 255}, 10);
     p->bottomNote = T("Автор: ", "Author: ") + std::string("Max Jansen, ") + std::to_string(currentYear()) + ", email: jansen.max.dev@gmail.com";
     layoutPage(*p);
     return p;
