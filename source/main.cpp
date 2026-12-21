@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include <sstream>
+#include <functional>
 #include <cstdio>
 #include <sys/stat.h>
 
@@ -214,45 +215,79 @@ static bool loadReleases(const std::string& full, std::vector<Release>& rels, st
 }
 
 // ---------- UI ----------
-static void confirmDownload(const Asset& asset) {
-    brls::Dialog* dialog = new brls::Dialog("Скачать файл\n" + asset.name + " (" + mb(asset.size) + ")\nв папку sdmc:/downloads ?");
-    Asset a = asset;
-    dialog->addButton("Скачать", [dialog, a](brls::View* view) {
-        brls::Application::notify("Скачивание... Подожди, экран может замереть");
-        dialog->close([a]() {
-            std::string err;
-            if (downloadFile(a.url, a.name, err)) brls::Application::notify("Готово: sdmc:/downloads/" + a.name);
-            else brls::Application::notify("Ошибка: " + err);
-        });
-    });
-    dialog->addButton("Отмена", [dialog](brls::View* view) { dialog->close(); });
-    dialog->setCancelable(true);
-    dialog->open();
+class PageActivity : public brls::Activity {
+public:
+    explicit PageActivity(brls::View* v) : view(v) {}
+    brls::View* createContentView() override { return view; }
+private:
+    brls::View* view;
+};
+
+static void pushPage(brls::View* v) { brls::Application::pushActivity(new PageActivity(v)); }
+
+static brls::Label* mkLabel(const std::string& text, float size, bool focusable, float marginBottom) {
+    brls::Label* l = new brls::Label();
+    l->setText(text);
+    l->setFontSize(size);
+    l->setMarginBottom(marginBottom);
+    l->setFocusable(focusable);
+    return l;
 }
 
-static void openRelease(const std::string& repoName, const Release& rel) {
-    brls::AppletFrame* frame = new brls::AppletFrame(true, true);
-    frame->setTitle(rel.tag + (rel.name.empty() || rel.name == rel.tag ? "" : " - " + rel.name));
-    brls::List* list = new brls::List();
+static brls::Button* mkButton(const std::string& text, std::function<void()> cb) {
+    brls::Button* b = new brls::Button();
+    b->setText(text);
+    b->setMarginBottom(6);
+    b->registerClickAction([cb](brls::View* view) {
+        cb();
+        return true;
+    });
+    return b;
+}
 
-    std::string notes = cleanMarkdown(rel.body);
-    auto parts = chunks(notes, 450, 12);
+static brls::AppletFrame* mkFrame(const std::string& title, brls::Box*& box) {
+    brls::AppletFrame* frame = new brls::AppletFrame();
+    frame->setTitle(title);
+    box = new brls::Box(brls::Axis::COLUMN);
+    box->setPadding(10, 40, 10, 40);
+    brls::ScrollingFrame* scroll = new brls::ScrollingFrame();
+    scroll->setContentView(box);
+    frame->setContentView(scroll);
+    return frame;
+}
+
+static void doDownload(const Asset& a) {
+    brls::Application::notify("Скачивание: " + a.name);
+    std::string err;
+    if (downloadFile(a.url, a.name, err)) brls::Application::notify("Готово: sdmc:/downloads/" + a.name);
+    else brls::Application::notify("Ошибка: " + err);
+}
+
+static void addFileRow(brls::Box* box, const Asset& a) {
+    brls::Box* row = new brls::Box(brls::Axis::ROW);
+    row->setAlignItems(brls::AlignItems::CENTER);
+    row->setMarginBottom(8);
+    brls::Label* l = mkLabel(a.name + "  (" + mb(a.size) + ")", 18, false, 0);
+    l->setGrow(1.0f);
+    row->addView(l);
+    Asset copy = a;
+    row->addView(mkButton("Скачать", [copy]() { doDownload(copy); }));
+    box->addView(row);
+}
+
+static void openRelease(const Release& rel) {
+    brls::Box* box = nullptr;
+    brls::AppletFrame* frame = mkFrame(rel.tag + (rel.name.empty() || rel.name == rel.tag ? "" : " - " + rel.name), box);
+
+    box->addView(mkLabel("Что нового  (" + day(rel.date) + ")", 22, true, 8));
+    auto parts = chunks(cleanMarkdown(rel.body), 450, 12);
     if (parts.empty()) parts.push_back("Описание релиза отсутствует");
-    for (size_t i = 0; i < parts.size(); i++) {
-        std::string title = "Что нового";
-        if (parts.size() > 1) title += " (" + std::to_string(i + 1) + "/" + std::to_string(parts.size()) + ")";
-        list->addView(new brls::ListItem(title, parts[i]));
-    }
-    for (auto& as : rel.assets) {
-        brls::ListItem* item = new brls::ListItem(as.name);
-        item->setValue("Скачать  " + mb(as.size), false);
-        Asset copy = as;
-        item->getClickEvent()->subscribe([copy](brls::View* view) { confirmDownload(copy); });
-        list->addView(item);
-    }
-    if (rel.assets.empty()) list->addView(new brls::ListItem("Файлов в релизе нет"));
-    frame->setContentView(list);
-    brls::Application::pushView(frame);
+    for (auto& p : parts) box->addView(mkLabel(p, 18, true, 10));
+
+    box->addView(mkLabel("Файлы", 22, true, 8));
+    for (auto& as : rel.assets) addFileRow(box, as);
+    if (rel.assets.empty()) box->addView(mkLabel("Файлов в релизе нет", 18, true, 8));
+    pushPage(frame);
 }
 
 static void openReleases(const Repo& repo) {
@@ -261,67 +296,50 @@ static void openReleases(const Repo& repo) {
     if (!loadReleases(repo.name, rels, err)) { brls::Application::notify("Ошибка загрузки релизов: " + err); return; }
     if (rels.empty()) { brls::Application::notify("У проекта нет релизов"); return; }
 
-    brls::AppletFrame* frame = new brls::AppletFrame(true, true);
-    frame->setTitle("Релизы: " + repo.name);
-    brls::List* list = new brls::List();
+    brls::Box* box = nullptr;
+    brls::AppletFrame* frame = mkFrame("Релизы: " + repo.name, box);
     for (auto& r : rels) {
-        std::string label = r.tag + (r.name.empty() || r.name == r.tag ? "" : "  " + r.name);
-        std::string desc = day(r.date) + "  |  файлов: " + std::to_string(r.assets.size());
-        std::string notes = cut(cleanMarkdown(r.body), 200);
-        if (!notes.empty()) desc += "\n" + notes;
-        brls::ListItem* item = new brls::ListItem(label, desc);
+        std::string label = day(r.date) + "   " + r.tag + (r.name.empty() || r.name == r.tag ? "" : "   " + r.name);
         Release copy = r;
-        std::string repoName = repo.name;
-        item->getClickEvent()->subscribe([repoName, copy](brls::View* view) { openRelease(repoName, copy); });
-        list->addView(item);
+        box->addView(mkButton(label, [copy]() { openRelease(copy); }));
+        std::string info = "Файлов: " + std::to_string(r.assets.size());
+        std::string notes = cut(cleanMarkdown(r.body), 160);
+        if (!notes.empty()) info += "  |  " + notes;
+        box->addView(mkLabel(info, 15, false, 14));
     }
-    frame->setContentView(list);
-    brls::Application::pushView(frame);
+    pushPage(frame);
 }
 
 static void openRepo(const Repo& repo) {
-    brls::AppletFrame* frame = new brls::AppletFrame(true, true);
-    frame->setTitle(repo.name);
-    brls::List* list = new brls::List();
+    brls::Box* box = nullptr;
+    brls::AppletFrame* frame = mkFrame(repo.name, box);
 
-    brls::ListItem* install = new brls::ListItem("Установить", "Открыть список релизов с файлами для скачивания");
     Repo copy = repo;
-    install->getClickEvent()->subscribe([copy](brls::View* view) { openReleases(copy); });
-    list->addView(install);
-
-    list->addView(new brls::ListItem("Информация",
-        "Звёзд: " + std::to_string(repo.stars) + "\nОбновлено: " + day(repo.updated) + "\n" + repo.url));
-    list->addView(new brls::ListItem("Описание", repo.desc.empty() ? "Нет описания" : repo.desc));
+    box->addView(mkButton("Установить (релизы)", [copy]() { openReleases(copy); }));
+    box->addView(mkLabel("Звёзд: " + std::to_string(repo.stars) + "   Обновлено: " + day(repo.updated), 18, true, 8));
+    box->addView(mkLabel(repo.desc.empty() ? "Нет описания" : repo.desc, 20, true, 14));
 
     std::string readme, err;
     if (httpGet("https://api.github.com/repos/" + repo.name + "/readme", readme, err, "Accept: application/vnd.github.raw+json")) {
         auto parts = chunks(cleanMarkdown(cut(readme, 20000)), 450, 30);
-        for (size_t i = 0; i < parts.size(); i++)
-            list->addView(new brls::ListItem("README (" + std::to_string(i + 1) + "/" + std::to_string(parts.size()) + ")", parts[i]));
+        for (auto& p : parts) box->addView(mkLabel(p, 17, true, 10));
     } else {
-        list->addView(new brls::ListItem("README", "Не удалось загрузить: " + err));
+        box->addView(mkLabel("README не загружен: " + err, 17, true, 10));
     }
-    frame->setContentView(list);
-    brls::Application::pushView(frame);
+    pushPage(frame);
 }
 
 static brls::View* buildRepoView() {
-    brls::AppletFrame* frame = new brls::AppletFrame(true, true);
-    frame->setTitle("GitHub: Nintendo Switch (по дате обновления)");
-    brls::List* list = new brls::List();
+    brls::Box* box = nullptr;
+    brls::AppletFrame* frame = mkFrame("GitHub: Nintendo Switch (по дате обновления)", box);
     std::vector<Repo> repos;
     std::string err;
-    if (!loadRepos(repos, err)) {
-        list->addView(new brls::ListItem("Не удалось загрузить список", err + "\nПерезапусти приложение"));
-    }
+    if (!loadRepos(repos, err)) box->addView(mkLabel("Не удалось загрузить список: " + err + "\nПерезапусти приложение", 20, true, 8));
     for (auto& r : repos) {
-        brls::ListItem* item = new brls::ListItem(r.name, cut(r.desc, 160));
-        item->setValue(day(r.updated), true);
         Repo copy = r;
-        item->getClickEvent()->subscribe([copy](brls::View* view) { openRepo(copy); });
-        list->addView(item);
+        box->addView(mkButton(day(r.updated) + "   " + r.name, [copy]() { openRepo(copy); }));
+        if (!r.desc.empty()) box->addView(mkLabel(cut(r.desc, 140), 15, false, 12));
     }
-    frame->setContentView(list);
     return frame;
 }
 
@@ -329,13 +347,10 @@ int main(int argc, char* argv[]) {
     socketInitializeDefault();
     curl_global_init(CURL_GLOBAL_DEFAULT);
 
-    brls::Logger::setLogLevel(brls::LogLevel::DEBUG);
-    brls::i18n::loadTranslations();
-    if (!brls::Application::init("GH Browser")) return EXIT_FAILURE;
+    if (!brls::Application::init()) return EXIT_FAILURE;
     brls::Application::createWindow("GH Browser");
-    brls::Application::setCommonFooter("GH Browser 0.2");
 
-    brls::Application::pushView(buildRepoView());
+    brls::Application::pushActivity(new PageActivity(buildRepoView()));
     while (brls::Application::mainLoop());
 
     curl_global_cleanup();
