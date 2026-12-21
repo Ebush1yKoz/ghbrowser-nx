@@ -43,6 +43,14 @@ static std::string day(const std::string& iso) { return iso.size() >= 10 ? iso.s
 static int gLang = 0;  // 0 = ru, 1 = en
 static std::string T(const char* ru, const char* en) { return gLang == 0 ? std::string(ru) : std::string(en); }
 
+static std::vector<std::string> gHistory;
+static void addHistory(const std::string& q) {
+    if (q.empty()) return;
+    gHistory.erase(std::remove(gHistory.begin(), gHistory.end(), q), gHistory.end());
+    gHistory.insert(gHistory.begin(), q);
+    if (gHistory.size() > 20) gHistory.resize(20);
+}
+
 struct Settings { std::string dir = "sdmc:/switch"; };
 static Settings gSet;
 static const char* SETTINGS_FILE = "sdmc:/switch/ghbrowser/settings.json";
@@ -68,6 +76,7 @@ static bool saveSettings() {
     json j;
     j["language"] = gLang == 0 ? "ru" : "en";
     j["download_dir"] = gSet.dir;
+    j["history"] = gHistory;
     FILE* f = fopen(SETTINGS_FILE, "w");
     if (!f) return false;
     std::string d = j.dump(2);
@@ -91,6 +100,15 @@ static bool loadSettings() {
     else if (l == "en") gLang = 1;
     std::string dir = S(j, "download_dir");
     if (!dir.empty()) gSet.dir = dir;
+    if (j.contains("history") && j["history"].is_array()) {
+        gHistory.clear();
+        for (auto& h : j["history"]) {
+            if (h.is_string() && gHistory.size() < 20) {
+                std::string v = h.get<std::string>();
+                if (!v.empty()) gHistory.push_back(v);
+            }
+        }
+    }
     return true;
 }
 
@@ -130,6 +148,17 @@ static long long daysFromCivil(int y, unsigned m, unsigned d) {
     const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
     const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     return era * 146097LL + (long long)doe - 719468;
+}
+static int currentYear() {
+    if (timeOk) {
+        u64 ts = 0;
+        TimeCalendarTime cal;
+        TimeCalendarAdditionalInfo info;
+        if (R_SUCCEEDED(timeGetCurrentTime(TimeType_UserSystemClock, &ts)) && R_SUCCEEDED(timeToCalendarTimeWithMyRule(ts, &cal, &info)))
+            return (int)cal.year;
+    }
+    const char* d = __DATE__;
+    return atoi(d + 7);
 }
 static std::string fmtTime(const std::string& iso) {
     int Y, M, D, h, mi, sec;
@@ -563,6 +592,7 @@ struct Page {
     std::shared_ptr<ImgLoader> loader;
     std::function<bool(struct Page&)> loadMore;
     std::function<std::string()> titleFn;
+    std::string bottomNote;
 };
 
 static std::vector<Page*> stackPages;
@@ -820,6 +850,7 @@ static void drawPage(Page& p) {
         }
     }
     SDL_RenderSetClipRect(ren, nullptr);
+    if (!p.bottomNote.empty()) drawText(fit(p.bottomNote, 16, CW), 16, GRAY, X0, VIEW_BOT - 26);
 
     drawRect(0, 0, SW, VIEW_TOP - 6, {45, 45, 45, 255});
     drawText(fit(p.titleFn ? p.titleFn() : p.title, 30, SW - 120), 30, WHITE, 60, 22);
@@ -1212,30 +1243,39 @@ static std::string trimQ(const std::string& q) {
     return q.substr(a, b - a + 1);
 }
 
+static void doSearch(const std::string& q) {
+    gQuery = q;
+    addHistory(q);
+    delete stackPages.back();
+    stackPages.pop_back();
+    replaceTop(buildRepoPage());
+    persist();
+}
+
 static Page* buildSearchPage(const std::string& query, bool focusSearch) {
+    (void)focusSearch;
     Page* p = new Page();
     p->titleFn = []() { return T("Поиск репозиториев", "Search repositories"); };
     addText(*p, T("Запрос всегда начинается с «Nintendo Switch». Допиши справа, что искать.", "The query always starts with \"Nintendo Switch\". Type what to search for on the right."), 19, GRAY, 12);
     Item& f = addButton(*p, "", "", [query]() {
         deferred = [query]() {
             std::string out;
-            if (askText(T("Что искать", "Search for"), query, out)) replaceTop(buildSearchPage(trimQ(out), true));
+            if (askText(T("Что искать", "Search for"), query, out)) doSearch(trimQ(out));
         };
     });
     f.field = true;
     f.text = query;
     addButton(*p, T("Поиск", "Search"), "", [query]() {
-        deferred = [query]() {
-            gQuery = query;
-            delete stackPages.back();
-            stackPages.pop_back();
-            replaceTop(buildRepoPage());
-        };
+        deferred = [query]() { doSearch(query); };
     });
-    layoutPage(*p);
-    if (focusSearch) {
-        for (int i = (int)p->items.size() - 1; i >= 0; i--) if (p->items[i].kind == K_BUTTON) { p->focus = i; break; }
+    if (!gHistory.empty()) {
+        addText(*p, T("История поиска", "Search history"), 20, ACCENT, 8);
+        for (auto& h : gHistory) {
+            std::string hq = h;
+            addButton(*p, hq, "", [hq]() { deferred = [hq]() { doSearch(hq); }; });
+        }
     }
+    layoutPage(*p);
     return p;
 }
 
@@ -1298,6 +1338,14 @@ static Page* buildSettingsPage() {
     addButton(*p, gSet.dir, T("Изменить", "Change"), []() {
         deferred = []() { pushPage(buildDirPage(gSet.dir)); };
     });
+    pushItem(*p, K_RULE);
+    {
+        Item& t = pushItem(*p, K_TEXT);
+        t.text = "GitHub browser for Nintendo Switch";
+        t.size = 28; t.bold = true; t.gap = 6;
+    }
+    addText(*p, "v0.8.0", 18, GRAY, 10);
+    p->bottomNote = T("Автор: ", "Author: ") + std::string("Max Jansen, ") + std::to_string(currentYear()) + ", email: jansen.max.dev@gmail.com";
     layoutPage(*p);
     return p;
 }
@@ -1403,6 +1451,7 @@ static int runApp() {
         }
         if ((down & HidNpadButton_B) && stackPages.size() == 1) {
             drawMessage(T("Обновление списка...", "Refreshing list..."));
+            gQuery.clear();
             Page* np = buildRepoPage();
             delete stackPages[0];
             stackPages[0] = np;

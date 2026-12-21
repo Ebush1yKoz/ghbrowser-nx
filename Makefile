@@ -10,7 +10,7 @@ SOURCES  := source
 INCLUDES := include
 APP_TITLE   := GH Browser
 APP_AUTHOR  := Max
-APP_VERSION := 0.7.0
+APP_VERSION := 0.8.0
 ICON        := icon.jpg
 
 PKGCFG := $(DEVKITPRO)/portlibs/switch/bin/aarch64-none-elf-pkg-config
