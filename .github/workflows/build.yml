@@ -18,6 +18,7 @@ jobs:
         run: |
           git clone --recursive --depth 1 https://github.com/natinusala/borealis.git borealis
           cp -r borealis/resources resources
+          sed -i '1i #include <optional>' borealis/library/lib/extern/nanovg-deko3d/include/nanovg/dk_renderer.hpp
       - name: Build
         run: make -j2
       - uses: actions/upload-artifact@v4
