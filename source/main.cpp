@@ -94,6 +94,34 @@ static bool loadSettings() {
     return true;
 }
 
+static std::string gQuery;
+static std::string searchUrl(int page) {
+    std::string q = "Nintendo Switch";
+    if (!gQuery.empty()) q += " " + gQuery;
+    CURL* c = curl_easy_init();
+    char* e = c ? curl_easy_escape(c, q.c_str(), 0) : nullptr;
+    std::string enc = e ? e : "nintendo%20switch";
+    if (e) curl_free(e);
+    if (c) curl_easy_cleanup(c);
+    return "https://api.github.com/search/repositories?q=" + enc + "&sort=updated&order=desc&per_page=50&page=" + std::to_string(page);
+}
+
+static bool askText(const std::string& header, const std::string& initial, std::string& out) {
+    SwkbdConfig kbd;
+    if (R_FAILED(swkbdCreate(&kbd, 0))) return false;
+    swkbdConfigMakePresetDefault(&kbd);
+    swkbdConfigSetHeaderText(&kbd, header.c_str());
+    swkbdConfigSetGuideText(&kbd, header.c_str());
+    swkbdConfigSetInitialText(&kbd, initial.c_str());
+    swkbdConfigSetStringLenMax(&kbd, 60);
+    char buf[256] = {0};
+    Result rc = swkbdShow(&kbd, buf, sizeof(buf));
+    swkbdClose(&kbd);
+    if (R_FAILED(rc)) return false;
+    out = buf;
+    return true;
+}
+
 static bool timeOk = false;
 static long long daysFromCivil(int y, unsigned m, unsigned d) {
     y -= m <= 2;
@@ -472,7 +500,7 @@ static std::vector<std::string> chunks(const std::string& text, size_t maxLen, s
 // ---------- GitHub data ----------
 static bool loadRepos(std::vector<Repo>& repos, std::string& err, int page = 1) {
     std::string body;
-    if (!httpGet("https://api.github.com/search/repositories?q=nintendo+switch&sort=updated&order=desc&per_page=50&page=" + std::to_string(page), body, err)) return false;
+    if (!httpGet(searchUrl(page), body, err)) return false;
     json j = json::parse(body, nullptr, false);
     if (j.is_discarded() || !j.contains("items") || !j["items"].is_array()) { err = "bad JSON"; return false; }
     for (auto& it : j["items"]) {
@@ -521,7 +549,7 @@ struct Item {
     SDL_Color col = {255, 255, 255, 255};
     int gap = 10;
     int indent = 0;
-    bool bold = false, code = false, bar = false, underline = false;
+    bool bold = false, code = false, bar = false, underline = false, field = false;
     ImgSlot* img = nullptr;
     std::function<void()> action;
     std::function<void()> yAction;
@@ -542,6 +570,7 @@ static std::string toastText;
 static Uint32 toastUntil = 0;
 static SDL_Rect yPill = {0, 0, 0, 0};
 static SDL_Rect xHint = {0, 0, 0, 0};
+static SDL_Rect minusHint = {0, 0, 0, 0};
 static long long imgBytes = 0;
 static void toast(const std::string& s) { toastText = cut(s, 220); toastUntil = SDL_GetTicks() + 4000; }
 
@@ -750,6 +779,28 @@ static void drawPage(Page& p) {
         } else {
             bool foc = (int)i == p.focus;
             drawRect(X0, y, CW, BTN_H, foc ? SDL_Color{90, 90, 90, 255} : SDL_Color{70, 70, 70, 255});
+            if (it.field) {
+                std::string left = "Nintendo Switch + ";
+                Tex lt = getText(left, 24, GRAY);
+                drawText(left, 24, GRAY, X0 + 20, y + (BTN_H - lt.h) / 2);
+                int fx = X0 + 20 + lt.w + 10, fw = X0 + CW - 20 - fx;
+                drawRect(fx, y + 7, fw, BTN_H - 14, {30, 30, 30, 255});
+                SDL_SetRenderDrawColor(ren, 150, 150, 150, 255);
+                SDL_Rect fr = {fx, y + 7, fw, BTN_H - 14};
+                SDL_RenderDrawRect(ren, &fr);
+                bool empty = it.text.empty();
+                std::string val = fit(empty ? T("нажми A и введи текст", "press A and type") : it.text, 24, fw - 24);
+                Tex vt = getText(val, 24, empty ? GRAY : WHITE);
+                drawText(val, 24, empty ? GRAY : WHITE, fx + 12, y + (BTN_H - vt.h) / 2);
+                if (foc) {
+                    SDL_SetRenderDrawColor(ren, 60, 160, 255, 255);
+                    for (int k = 0; k < 4; k++) {
+                        SDL_Rect r = {X0 - k, y - k, CW + 2 * k, BTN_H + 2 * k};
+                        SDL_RenderDrawRect(ren, &r);
+                    }
+                }
+                continue;
+            }
             if (foc) {
                 SDL_SetRenderDrawColor(ren, 60, 160, 255, 255);
                 for (int k = 0; k < 4; k++) {
@@ -778,18 +829,21 @@ static void drawPage(Page& p) {
 
     int hx = 40;
     xHint = {0, 0, 0, 0};
+    minusHint = {0, 0, 0, 0};
     bool mainPg = stackPages.size() == 1;
     std::vector<std::string> hints;
     hints.push_back(T("A Открыть", "A Open"));
     hints.push_back(mainPg ? T("B Обновить", "B Refresh") : T("B Назад", "B Back"));
     hints.push_back(T("L/R Страница", "L/R Page"));
-    if (mainPg) hints.push_back(T("X Настройки", "X Settings"));
+    if (mainPg) hints.push_back(T("X Поиск", "X Search"));
+    if (mainPg) hints.push_back(T("- Настройки", "- Settings"));
     hints.push_back(T("+ Выход", "+ Exit"));
     for (size_t i = 0; i < hints.size(); i++) {
         Tex t = getText(hints[i], 20, WHITE);
         drawText(hints[i], 20, WHITE, hx, 678);
         if (mainPg && hints[i].rfind("X ", 0) == 0) xHint = {hx - 8, 668, t.w + 16, 36};
-        hx += t.w + 36;
+        if (mainPg && hints[i].rfind("- ", 0) == 0) minusHint = {hx - 8, 668, t.w + 16, 36};
+        hx += t.w + 30;
     }
     yPill = {0, 0, 0, 0};
     if (currentYAction(p)) {
@@ -1097,7 +1151,11 @@ static void appendRepos(Page& p, const std::vector<Repo>& repos, RepoState& st) 
 static Page* buildRepoPage() {
     drawMessage(T("Поиск на GitHub...", "Searching GitHub..."));
     Page* p = new Page();
-    p->titleFn = []() { return T("GitHub: Nintendo Switch (по дате обновления)", "GitHub: Nintendo Switch (by last update)"); };
+    p->titleFn = []() {
+        std::string base = "Nintendo Switch";
+        if (!gQuery.empty()) base += " " + gQuery;
+        return "GitHub: " + base + T(" (по дате обновления)", " (by last update)");
+    };
     auto st = std::make_shared<RepoState>();
     std::vector<Repo> repos;
     std::string err;
@@ -1146,6 +1204,40 @@ static std::string parentPath(const std::string& path) {
 }
 
 static Page* buildSettingsPage();
+
+static std::string trimQ(const std::string& q) {
+    size_t a = q.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return "";
+    size_t b = q.find_last_not_of(" \t\r\n");
+    return q.substr(a, b - a + 1);
+}
+
+static Page* buildSearchPage(const std::string& query, bool focusSearch) {
+    Page* p = new Page();
+    p->titleFn = []() { return T("Поиск репозиториев", "Search repositories"); };
+    addText(*p, T("Запрос всегда начинается с «Nintendo Switch». Допиши справа, что искать.", "The query always starts with \"Nintendo Switch\". Type what to search for on the right."), 19, GRAY, 12);
+    Item& f = addButton(*p, "", "", [query]() {
+        deferred = [query]() {
+            std::string out;
+            if (askText(T("Что искать", "Search for"), query, out)) replaceTop(buildSearchPage(trimQ(out), true));
+        };
+    });
+    f.field = true;
+    f.text = query;
+    addButton(*p, T("Поиск", "Search"), "", [query]() {
+        deferred = [query]() {
+            gQuery = query;
+            delete stackPages.back();
+            stackPages.pop_back();
+            replaceTop(buildRepoPage());
+        };
+    });
+    layoutPage(*p);
+    if (focusSearch) {
+        for (int i = (int)p->items.size() - 1; i >= 0; i--) if (p->items[i].kind == K_BUTTON) { p->focus = i; break; }
+    }
+    return p;
+}
 
 static Page* buildDirPage(const std::string& cur) {
     Page* p = new Page();
@@ -1212,6 +1304,10 @@ static Page* buildSettingsPage() {
 
 static void tapAt(Page& p, int x, int y) {
     if (xHint.w > 0 && stackPages.size() == 1 && x >= xHint.x && x < xHint.x + xHint.w && y >= xHint.y && y < xHint.y + xHint.h) {
+        deferred = []() { pushPage(buildSearchPage(gQuery, false)); };
+        return;
+    }
+    if (minusHint.w > 0 && stackPages.size() == 1 && x >= minusHint.x && x < minusHint.x + minusHint.w && y >= minusHint.y && y < minusHint.y + minusHint.h) {
         deferred = []() { pushPage(buildSettingsPage()); };
         return;
     }
@@ -1313,8 +1409,12 @@ static int runApp() {
             vel = 0;
             continue;
         }
-        if ((down & HidNpadButton_X) && stackPages.size() == 1) {
+        if ((down & HidNpadButton_Minus) && stackPages.size() == 1) {
             pushPage(buildSettingsPage());
+            continue;
+        }
+        if ((down & HidNpadButton_X) && stackPages.size() == 1) {
+            pushPage(buildSearchPage(gQuery, false));
             continue;
         }
         if (down & HidNpadButton_Y) {
