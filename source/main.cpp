@@ -213,7 +213,7 @@ static void logLine(const char* s) {
 
 // ---------- SDL basics ----------
 static const int SW = 1280, SH = 720;
-static const int VIEW_TOP = 84, VIEW_BOT = 650, X0 = 40, CW = 1188, BTN_H = 54;
+static const int VIEW_TOP = 98, VIEW_BOT = 650, X0 = 40, CW = 1176, BTN_H = 54;
 static const SDL_Color WHITE = {255, 255, 255, 255};
 static const SDL_Color GRAY = {170, 170, 170, 255};
 static const SDL_Color ACCENT = {110, 200, 255, 255};
@@ -911,9 +911,14 @@ static void drawPage(Page& p) {
     SDL_RenderSetClipRect(ren, nullptr);
     if (!p.bottomNote.empty()) drawText(fit(p.bottomNote, 16, CW), 16, GRAY, X0, VIEW_BOT - 26);
 
-    drawRect(0, 0, SW, VIEW_TOP - 6, {45, 45, 45, 255});
-    drawText(fit(p.titleFn ? p.titleFn() : p.title, 30, SW - 120), 30, WHITE, 60, 22);
-    drawRect(30, VIEW_TOP - 4, SW - 60, 2, {220, 220, 220, 255});
+    drawRect(0, 0, SW, VIEW_TOP - 2, {45, 45, 45, 255});
+    std::string exitLabel = T("+  Выход", "+  Exit");
+    Tex et = getText(exitLabel, 20, WHITE);
+    int ew = et.w + 32;
+    fillRound(SW - 40 - ew, 17, ew, 38, 19, {70, 70, 70, 255});
+    drawText(exitLabel, 20, WHITE, SW - 40 - ew + 16, 17 + (38 - et.h) / 2);
+    drawText(fit(p.titleFn ? p.titleFn() : p.title, 30, SW - 60 - ew - 60), 30, WHITE, 60, 17);
+    drawRect(30, 70, SW - 60, 2, {220, 220, 220, 255});
     drawRect(0, VIEW_BOT + 2, SW, SH - VIEW_BOT, {45, 45, 45, 255});
     drawRect(30, VIEW_BOT + 4, SW - 60, 2, {220, 220, 220, 255});
 
@@ -938,7 +943,6 @@ static void drawPage(Page& p) {
     } else if (p.favMode == 2) {
         hints.push_back({"X", T("Убрать из избранного", "Remove from favorites"), 1});
     }
-    hints.push_back({"+", T("Выход", "Exit"), -1});
     for (auto& h : hints) {
         int startX = hx;
         Tex kt = getText(h.key, 20, WHITE);
@@ -1440,7 +1444,7 @@ static Page* buildSettingsPage() {
         t.text = "GitHub browser for Nintendo Switch";
         t.size = 28; t.bold = true; t.gap = 6;
     }
-    addText(*p, "v0.9.0", 18, GRAY, 10);
+    addText(*p, "v0.9.1", 18, GRAY, 10);
     p->bottomNote = T("Автор: ", "Author: ") + std::string("Max Jansen, ") + std::to_string(currentYear()) + ", email: jansen.max.dev@gmail.com";
     layoutPage(*p);
     return p;
