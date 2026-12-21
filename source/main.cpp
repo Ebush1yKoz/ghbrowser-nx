@@ -1,6 +1,10 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
 #include <map>
+#include <memory>
+#include <atomic>
+#include <cctype>
+#include <SDL2/SDL_image.h>
 #include <cmath>
 #include <switch.h>
 #include <curl/curl.h>
@@ -38,12 +42,19 @@ static std::string mb(long long b) {
     return t;
 }
 
+// ---------- log ----------
+static void logLine(const char* s) {
+    FILE* f = fopen("sdmc:/ghbrowser_log.txt", "a");
+    if (f) { fprintf(f, "%s\n", s); fclose(f); }
+}
+
 // ---------- SDL basics ----------
 static const int SW = 1280, SH = 720;
 static const int VIEW_TOP = 84, VIEW_BOT = 650, X0 = 40, CW = 1150, BTN_H = 54;
 static const SDL_Color WHITE = {255, 255, 255, 255};
 static const SDL_Color GRAY = {170, 170, 170, 255};
 static const SDL_Color ACCENT = {110, 200, 255, 255};
+static const SDL_Color LINK = {88, 166, 255, 255};
 
 static SDL_Window* win = nullptr;
 static SDL_Renderer* ren = nullptr;
@@ -51,29 +62,36 @@ static PadState pad;
 static PlFontData fontData;
 static std::map<int, TTF_Font*> fonts;
 
-static TTF_Font* getFont(int size) {
-    auto it = fonts.find(size);
+static TTF_Font* getFont(int size, int style) {
+    int key = size * 4 + style;
+    auto it = fonts.find(key);
     if (it != fonts.end()) return it->second;
-    TTF_Font* f = TTF_OpenFontRW(SDL_RWFromMem(fontData.address, (int)fontData.size), 0, size);
-    fonts[size] = f;
+    TTF_Font* f = nullptr;
+    if (fontData.address) f = TTF_OpenFontRW(SDL_RWFromMem(fontData.address, (int)fontData.size), 0, size);
+    if (f) TTF_SetFontStyle(f, style ? TTF_STYLE_BOLD : TTF_STYLE_NORMAL);
+    fonts[key] = f;
     return f;
 }
 
 struct Tex { SDL_Texture* t; int w, h; };
 static std::map<std::string, Tex> texCache;
+static long long texBytes = 0;
 
-static Tex getText(const std::string& s, int size, SDL_Color c, int wrap = 0) {
+static void clearTexCache() {
+    for (auto& kv : texCache) if (kv.second.t) SDL_DestroyTexture(kv.second.t);
+    texCache.clear();
+    texBytes = 0;
+}
+
+static Tex getText(const std::string& s, int size, SDL_Color c, int wrap = 0, int style = 0) {
     if (s.empty()) return {nullptr, 0, size + 4};
-    char kb[48];
-    snprintf(kb, sizeof(kb), "%d|%d|%02x%02x%02x|", size, wrap, c.r, c.g, c.b);
+    char kb[64];
+    snprintf(kb, sizeof(kb), "%d|%d|%d|%02x%02x%02x|", size, wrap, style, c.r, c.g, c.b);
     std::string key = std::string(kb) + s;
     auto it = texCache.find(key);
     if (it != texCache.end()) return it->second;
-    if (texCache.size() > 700) {
-        for (auto& kv : texCache) if (kv.second.t) SDL_DestroyTexture(kv.second.t);
-        texCache.clear();
-    }
-    TTF_Font* f = getFont(size);
+    if (texCache.size() > 500 || texBytes > 40LL * 1024 * 1024) clearTexCache();
+    TTF_Font* f = getFont(size, style);
     SDL_Surface* sf = nullptr;
     if (f) sf = wrap > 0 ? TTF_RenderUTF8_Blended_Wrapped(f, s.c_str(), c, wrap) : TTF_RenderUTF8_Blended(f, s.c_str(), c);
     Tex t = {nullptr, 0, size + 4};
@@ -81,14 +99,15 @@ static Tex getText(const std::string& s, int size, SDL_Color c, int wrap = 0) {
         t.w = sf->w;
         t.h = sf->h;
         t.t = SDL_CreateTextureFromSurface(ren, sf);
+        texBytes += (long long)sf->w * sf->h * 4;
         SDL_FreeSurface(sf);
     }
     texCache[key] = t;
     return t;
 }
 
-static int drawText(const std::string& s, int size, SDL_Color c, int x, int y, int wrap = 0) {
-    Tex t = getText(s, size, c, wrap);
+static int drawText(const std::string& s, int size, SDL_Color c, int x, int y, int wrap = 0, int style = 0) {
+    Tex t = getText(s, size, c, wrap, style);
     if (t.t) { SDL_Rect r = {x, y, t.w, t.h}; SDL_RenderCopy(ren, t.t, nullptr, &r); }
     return t.h;
 }
@@ -99,8 +118,8 @@ static void drawRect(int x, int y, int w, int h, SDL_Color c) {
     SDL_RenderFillRect(ren, &r);
 }
 
-static std::string fit(const std::string& s, int size, int maxW) {
-    TTF_Font* f = getFont(size);
+static std::string fit(const std::string& s, int size, int maxW, int style = 0) {
+    TTF_Font* f = getFont(size, style);
     if (!f) return s;
     std::string t = s;
     if (t.size() > 200) t = cut(t, 200);
@@ -195,6 +214,77 @@ static bool httpGet(const std::string& url, std::string& out, std::string& err,
     }
     return false;
 }
+
+// ---------- binary fetch + image loader ----------
+struct BinCtx { std::vector<unsigned char>* out; std::atomic<bool>* cancel; };
+
+static size_t bcb(char* p, size_t s, size_t n, void* u) {
+    BinCtx* c = (BinCtx*)u;
+    size_t t = s * n;
+    if (c->out->size() + t > 4u * 1024 * 1024) return 0;
+    c->out->insert(c->out->end(), (unsigned char*)p, (unsigned char*)p + t);
+    return t;
+}
+static int bprog(void* u, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+    BinCtx* c = (BinCtx*)u;
+    return (c->cancel && c->cancel->load()) ? 1 : 0;
+}
+static bool fetchBinary(const std::string& url, std::vector<unsigned char>& out, std::atomic<bool>* cancel) {
+    CURL* c = curl_easy_init();
+    if (!c) return false;
+    BinCtx ctx = {&out, cancel};
+    setupCurl(c);
+    curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, bcb);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &ctx);
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, 25L);
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, bprog);
+    curl_easy_setopt(c, CURLOPT_XFERINFODATA, &ctx);
+    CURLcode rc = curl_easy_perform(c);
+    long code = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+    curl_easy_cleanup(c);
+    return rc == CURLE_OK && code == 200;
+}
+
+struct ImgSlot {
+    std::string url;
+    std::vector<unsigned char> data;
+    std::atomic<int> state{0};   // 0 wait, 1 loading, 2 data ready, 3 failed, 4 texture ready
+    SDL_Texture* tex = nullptr;
+    int w = 0, h = 0;
+};
+
+struct ImgLoader {
+    std::vector<std::unique_ptr<ImgSlot>> slots;
+    std::atomic<bool> cancel{false};
+    Thread th;
+    bool started = false;
+
+    static void entry(void* a) { ((ImgLoader*)a)->run(); }
+    void run() {
+        for (auto& s : slots) {
+            if (cancel.load()) break;
+            s->state = 1;
+            std::vector<unsigned char> d;
+            if (fetchBinary(s->url, d, &cancel) && !d.empty()) { s->data.swap(d); s->state = 2; }
+            else s->state = 3;
+        }
+    }
+    void start() {
+        if (slots.empty()) return;
+        if (R_SUCCEEDED(threadCreate(&th, entry, this, NULL, 0x80000, 0x2C, -2))) {
+            if (R_SUCCEEDED(threadStart(&th))) started = true;
+            else threadClose(&th);
+        }
+    }
+    ~ImgLoader() {
+        cancel = true;
+        if (started) { threadWaitForExit(&th); threadClose(&th); }
+        for (auto& s : slots) if (s->tex) SDL_DestroyTexture(s->tex);
+    }
+};
 
 static bool downloadFile(const std::string& url, const std::string& fname, std::string& err, DlCtx* ctx) {
     mkdir("sdmc:/downloads", 0777);
@@ -339,34 +429,48 @@ static bool loadReleases(const std::string& full, std::vector<Release>& rels, st
 }
 
 // ---------- pages ----------
-enum Kind { K_TEXT, K_BUTTON };
+enum Kind { K_TEXT, K_BUTTON, K_RULE, K_IMAGE };
 struct Item {
     Kind kind = K_TEXT;
     std::string text, right;
     int size = 20;
     SDL_Color col = {255, 255, 255, 255};
     int gap = 10;
+    int indent = 0;
+    bool bold = false, code = false, bar = false, underline = false;
+    ImgSlot* img = nullptr;
     std::function<void()> action;
+    std::function<void()> yAction;
     int y = 0, h = 0;
 };
 struct Page {
     std::string title;
     std::vector<Item> items;
     int scroll = 0, focus = -1, contentH = 0;
+    std::function<void()> yAction;
+    std::shared_ptr<ImgLoader> loader;
 };
 
 static std::vector<Page*> stackPages;
 static std::string toastText;
 static Uint32 toastUntil = 0;
+static SDL_Rect yPill = {0, 0, 0, 0};
+static long long imgBytes = 0;
 static void toast(const std::string& s) { toastText = s; toastUntil = SDL_GetTicks() + 4000; }
 
-static void addText(Page& p, const std::string& s, int size = 20, SDL_Color c = WHITE, int gap = 10) {
-    Item it; it.kind = K_TEXT; it.text = s; it.size = size; it.col = c; it.gap = gap;
-    p.items.push_back(it);
+static Item& pushItem(Page& p, Kind k) {
+    p.items.emplace_back();
+    p.items.back().kind = k;
+    return p.items.back();
 }
-static void addButton(Page& p, const std::string& text, const std::string& right, std::function<void()> act) {
-    Item it; it.kind = K_BUTTON; it.text = text; it.right = right; it.gap = 8; it.action = act;
-    p.items.push_back(it);
+static void addText(Page& p, const std::string& s, int size = 20, SDL_Color c = WHITE, int gap = 10) {
+    Item& it = pushItem(p, K_TEXT);
+    it.text = s; it.size = size; it.col = c; it.gap = gap;
+}
+static Item& addButton(Page& p, const std::string& text, const std::string& right, std::function<void()> act) {
+    Item& it = pushItem(p, K_BUTTON);
+    it.text = text; it.right = right; it.gap = 8; it.action = act;
+    return it;
 }
 
 static void clampScroll(Page& p) {
@@ -374,22 +478,32 @@ static void clampScroll(Page& p) {
     p.scroll = std::max(0, std::min(p.scroll, mx));
 }
 
-static void layoutPage(Page& p) {
+static void computeLayout(Page& p) {
     int y = 0;
-    p.focus = -1;
-    for (size_t i = 0; i < p.items.size(); i++) {
-        Item& it = p.items[i];
+    for (auto& it : p.items) {
         it.y = y;
         if (it.kind == K_TEXT) {
-            Tex t = getText(it.text, it.size, it.col, CW);
-            it.h = t.h + it.gap;
-        } else {
+            int wrapW = CW - it.indent - (it.code ? 24 : 0) - (it.bar ? 18 : 0);
+            Tex t = getText(it.text, it.size, it.col, wrapW, it.bold ? 1 : 0);
+            it.h = t.h + it.gap + (it.code ? 16 : 0) + (it.underline ? 12 : 0);
+        } else if (it.kind == K_BUTTON) {
             it.h = BTN_H + it.gap;
-            if (p.focus < 0) p.focus = (int)i;
+        } else if (it.kind == K_RULE) {
+            it.h = 26;
+        } else {
+            int st = it.img->state.load();
+            it.h = st == 4 ? it.img->h + 14 : (st == 3 ? 0 : 30);
         }
         y += it.h;
     }
     p.contentH = y + 10;
+    clampScroll(p);
+}
+
+static void layoutPage(Page& p) {
+    computeLayout(p);
+    p.focus = -1;
+    for (size_t i = 0; i < p.items.size(); i++) if (p.items[i].kind == K_BUTTON) { p.focus = (int)i; break; }
     p.scroll = 0;
 }
 
@@ -417,6 +531,53 @@ static void moveFocus(Page& p, int dir) {
     else { p.scroll += dir * 90; clampScroll(p); }
 }
 
+static std::function<void()> currentYAction(Page& p) {
+    if (p.focus >= 0 && p.items[p.focus].yAction) return p.items[p.focus].yAction;
+    return p.yAction;
+}
+
+static void pollImages(Page& p) {
+    if (!p.loader) return;
+    for (auto& it : p.items) {
+        if (it.kind != K_IMAGE) continue;
+        ImgSlot* s = it.img;
+        if (s->state.load() != 2) continue;
+        SDL_Surface* sf = nullptr;
+        if (imgBytes < 40LL * 1024 * 1024) {
+            SDL_RWops* rw = SDL_RWFromConstMem(s->data.data(), (int)s->data.size());
+            sf = IMG_Load_RW(rw, 1);
+        }
+        s->data.clear();
+        s->data.shrink_to_fit();
+        if (!sf || (long long)sf->w * sf->h > 12000000) {
+            if (sf) SDL_FreeSurface(sf);
+            s->state = 3;
+            computeLayout(p);
+            return;
+        }
+        double sc = std::min(1.0, std::min((double)CW / sf->w, 1400.0 / sf->h));
+        int nw = std::max(1, (int)(sf->w * sc)), nh = std::max(1, (int)(sf->h * sc));
+        SDL_Surface* use = sf;
+        if (nw != sf->w || nh != sf->h) {
+            SDL_Surface* dst = SDL_CreateRGBSurfaceWithFormat(0, nw, nh, 32, SDL_PIXELFORMAT_RGBA32);
+            if (dst) {
+                SDL_SetSurfaceBlendMode(sf, SDL_BLENDMODE_NONE);
+                SDL_BlitScaled(sf, nullptr, dst, nullptr);
+                use = dst;
+            }
+        }
+        s->tex = SDL_CreateTextureFromSurface(ren, use);
+        s->w = use->w;
+        s->h = use->h;
+        imgBytes += (long long)use->w * use->h * 4;
+        if (use != sf) SDL_FreeSurface(use);
+        SDL_FreeSurface(sf);
+        s->state = s->tex ? 4 : 3;
+        computeLayout(p);
+        return;
+    }
+}
+
 static void drawPage(Page& p) {
     SDL_SetRenderDrawColor(ren, 45, 45, 45, 255);
     SDL_RenderClear(ren);
@@ -426,9 +587,32 @@ static void drawPage(Page& p) {
     for (size_t i = 0; i < p.items.size(); i++) {
         Item& it = p.items[i];
         int y = VIEW_TOP + it.y - p.scroll;
-        if (y + it.h < VIEW_TOP || y > VIEW_BOT) continue;
+        if (it.h == 0 || y + it.h < VIEW_TOP || y > VIEW_BOT) continue;
         if (it.kind == K_TEXT) {
-            drawText(it.text, it.size, it.col, X0, y, CW);
+            int wrapW = CW - it.indent - (it.code ? 24 : 0) - (it.bar ? 18 : 0);
+            int style = it.bold ? 1 : 0;
+            Tex t = getText(it.text, it.size, it.col, wrapW, style);
+            int tx = X0 + it.indent;
+            if (it.code) {
+                drawRect(tx, y, CW - it.indent, t.h + 16, {26, 26, 26, 255});
+                drawText(it.text, it.size, it.col, tx + 12, y + 8, wrapW, style);
+            } else if (it.bar) {
+                drawRect(tx, y, 4, t.h, {110, 110, 110, 255});
+                drawText(it.text, it.size, it.col, tx + 18, y, wrapW, style);
+            } else {
+                drawText(it.text, it.size, it.col, tx, y, wrapW, style);
+            }
+            if (it.underline) drawRect(X0, y + t.h + 4, CW, 2, {90, 90, 90, 255});
+        } else if (it.kind == K_RULE) {
+            drawRect(X0, y + 11, CW, 2, {90, 90, 90, 255});
+        } else if (it.kind == K_IMAGE) {
+            ImgSlot* s = it.img;
+            if (s->state.load() == 4 && s->tex) {
+                SDL_Rect r = {X0 + (CW - s->w) / 2, y + 6, s->w, s->h};
+                SDL_RenderCopy(ren, s->tex, nullptr, &r);
+            } else {
+                drawText("загрузка изображения...", 16, GRAY, X0, y + 4);
+            }
         } else {
             bool foc = (int)i == p.focus;
             drawRect(X0, y, CW, BTN_H, foc ? SDL_Color{90, 90, 90, 255} : SDL_Color{70, 70, 70, 255});
@@ -457,7 +641,25 @@ static void drawPage(Page& p) {
     drawRect(30, VIEW_TOP - 4, SW - 60, 2, {220, 220, 220, 255});
     drawRect(0, VIEW_BOT + 2, SW, SH - VIEW_BOT, {45, 45, 45, 255});
     drawRect(30, VIEW_BOT + 4, SW - 60, 2, {220, 220, 220, 255});
-    drawText("A Открыть     B Назад     + Выход из программы     Касание: прокрутка", 20, WHITE, 40, 678);
+
+    int hx = 40;
+    const char* hints[3] = {"A Открыть", "B Назад", "+ Выход"};
+    for (int i = 0; i < 3; i++) {
+        Tex t = getText(hints[i], 20, WHITE);
+        drawText(hints[i], 20, WHITE, hx, 678);
+        hx += t.w + 36;
+    }
+    yPill = {0, 0, 0, 0};
+    if (currentYAction(p)) {
+        std::string label = "Y  Скачать (релизы)";
+        Tex t = getText(label, 22, WHITE, 0, 1);
+        int w = t.w + 36;
+        yPill = {SW - 40 - w, 664, w, 44};
+        drawRect(yPill.x, yPill.y, yPill.w, yPill.h, {35, 140, 75, 255});
+        SDL_SetRenderDrawColor(ren, 120, 230, 150, 255);
+        SDL_RenderDrawRect(ren, &yPill);
+        drawText(label, 22, WHITE, yPill.x + 18, yPill.y + (yPill.h - t.h) / 2, 0, 1);
+    }
 
     int vh = VIEW_BOT - VIEW_TOP;
     if (p.contentH > vh) {
@@ -469,11 +671,207 @@ static void drawPage(Page& p) {
     }
 
     if (SDL_GetTicks() < toastUntil) {
-        Tex t = getText(fit(toastText, 22, 1100), 22, WHITE);
+        std::string tt = fit(toastText, 22, 1100);
+        Tex t = getText(tt, 22, WHITE);
         drawRect((SW - t.w) / 2 - 20, 590, t.w + 40, 44, {20, 20, 20, 235});
-        drawText(fit(toastText, 22, 1100), 22, WHITE, (SW - t.w) / 2, 596);
+        drawText(tt, 22, WHITE, (SW - t.w) / 2, 596);
     }
     SDL_RenderPresent(ren);
+}
+
+// ---------- markdown ----------
+static std::string trimStr(const std::string& s) {
+    size_t a = s.find_first_not_of(" \t");
+    if (a == std::string::npos) return "";
+    size_t b = s.find_last_not_of(" \t");
+    return s.substr(a, b - a + 1);
+}
+
+static std::string decodeEntities(std::string s) {
+    static const char* from[] = {"&nbsp;", "&amp;", "&lt;", "&gt;", "&quot;", "&#39;"};
+    static const char* to[] = {" ", "&", "<", ">", "\"", "'"};
+    for (int k = 0; k < 6; k++) {
+        size_t pos = 0;
+        std::string f = from[k];
+        while ((pos = s.find(f, pos)) != std::string::npos) { s.replace(pos, f.size(), to[k]); pos += 1; }
+    }
+    return s;
+}
+
+static std::string inl(const std::string& s) { return trimStr(decodeEntities(stripInline(s))); }
+
+static void extractImages(std::string& line, std::vector<std::string>& urls) {
+    std::string out;
+    size_t i = 0;
+    while (i < line.size()) {
+        if (line.compare(i, 2, "![") == 0) {
+            size_t cb = line.find("](", i);
+            size_t pe = cb == std::string::npos ? cb : line.find(')', cb);
+            if (pe != std::string::npos) {
+                std::string u = line.substr(cb + 2, pe - cb - 2);
+                size_t sp = u.find(' ');
+                if (sp != std::string::npos) u = u.substr(0, sp);
+                urls.push_back(u);
+                i = pe + 1;
+                continue;
+            }
+        }
+        if (line.compare(i, 4, "<img") == 0) {
+            size_t e = line.find('>', i);
+            if (e != std::string::npos) {
+                std::string tag = line.substr(i, e - i);
+                size_t s = tag.find("src=");
+                if (s != std::string::npos && s + 5 < tag.size()) {
+                    char q = tag[s + 4];
+                    if (q == '"' || q == '\'') {
+                        size_t e2 = tag.find(q, s + 5);
+                        if (e2 != std::string::npos) urls.push_back(tag.substr(s + 5, e2 - s - 5));
+                    }
+                }
+                i = e + 1;
+                continue;
+            }
+        }
+        out += line[i++];
+    }
+    line = out;
+}
+
+static std::string resolveUrl(const std::string& repoFull, std::string u) {
+    if (u.rfind("http://", 0) == 0 || u.rfind("https://", 0) == 0) return u;
+    if (u.rfind("//", 0) == 0) return "https:" + u;
+    while (u.rfind("./", 0) == 0) u = u.substr(2);
+    while (!u.empty() && u[0] == '/') u = u.substr(1);
+    return "https://raw.githubusercontent.com/" + repoFull + "/HEAD/" + u;
+}
+
+static bool skipImage(const std::string& url) {
+    std::string l = url;
+    for (auto& c : l) c = (char)tolower((unsigned char)c);
+    size_t q = l.find('?');
+    std::string path = q == std::string::npos ? l : l.substr(0, q);
+    if (path.size() >= 4 && path.compare(path.size() - 4, 4, ".svg") == 0) return true;
+    if (l.find("shields.io") != std::string::npos || l.find("badge") != std::string::npos) return true;
+    return false;
+}
+
+static void addImage(Page& p, ImgLoader* L, const std::string& repoFull, const std::string& rawUrl) {
+    if (!L || L->slots.size() >= 12 || rawUrl.empty()) return;
+    std::string url = resolveUrl(repoFull, rawUrl);
+    if (skipImage(url)) return;
+    L->slots.emplace_back(new ImgSlot());
+    L->slots.back()->url = url;
+    Item& it = pushItem(p, K_IMAGE);
+    it.img = L->slots.back().get();
+}
+
+static void buildMarkdown(Page& p, const std::string& md, const std::string& repoFull, ImgLoader* L) {
+    std::istringstream ss(md);
+    std::string line, para, code;
+    bool inCode = false;
+    int codeLines = 0;
+    auto flushPara = [&]() {
+        if (!para.empty()) { addText(p, para, 20, WHITE, 14); para.clear(); }
+    };
+    while (std::getline(ss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::string tl = trimStr(line);
+        if (tl.rfind("```", 0) == 0 || tl.rfind("~~~", 0) == 0) {
+            if (inCode) {
+                if (!code.empty()) {
+                    Item& it = pushItem(p, K_TEXT);
+                    it.text = code; it.size = 17; it.col = {220, 220, 220, 255}; it.code = true; it.gap = 12;
+                }
+                code.clear(); codeLines = 0; inCode = false;
+            } else { flushPara(); inCode = true; }
+            continue;
+        }
+        if (inCode) {
+            if (codeLines < 80) { if (!code.empty()) code += "\n"; code += line; codeLines++; }
+            continue;
+        }
+        std::vector<std::string> imgs;
+        extractImages(line, imgs);
+        if (!imgs.empty()) { flushPara(); for (auto& u : imgs) addImage(p, L, repoFull, u); }
+        size_t a = line.find_first_not_of(" \t");
+        if (a == std::string::npos) { flushPara(); continue; }
+        int lead = 0;
+        for (size_t k = 0; k < a; k++) lead += line[k] == '\t' ? 4 : 1;
+        std::string t = line.substr(a);
+
+        if (t.size() >= 3 && t.find_first_not_of("-*_ ") == std::string::npos) {
+            flushPara();
+            pushItem(p, K_RULE);
+            continue;
+        }
+        int hl = 0;
+        if (t[0] == '#') {
+            while (hl < (int)t.size() && t[hl] == '#') hl++;
+            if (hl > 6 || hl >= (int)t.size() || t[hl] != ' ') hl = 0;
+        } else if (t.size() > 3 && t[0] == '<' && (t[1] == 'h' || t[1] == 'H') && t[2] >= '1' && t[2] <= '6') {
+            hl = t[2] - '0';
+        }
+        if (hl > 0) {
+            flushPara();
+            std::string text = inl(t[0] == '#' ? t.substr(hl + 1) : t);
+            if (!text.empty()) {
+                static const int sizes[7] = {20, 36, 31, 27, 24, 22, 20};
+                Item& it = pushItem(p, K_TEXT);
+                it.text = text; it.size = sizes[hl]; it.bold = true; it.gap = 14; it.underline = hl <= 2;
+                it.col = WHITE;
+            }
+            continue;
+        }
+        if (t[0] == '>') {
+            flushPara();
+            std::string q = inl(t.substr(1));
+            if (!q.empty()) {
+                Item& it = pushItem(p, K_TEXT);
+                it.text = q; it.size = 19; it.col = GRAY; it.bar = true; it.gap = 6;
+            }
+            continue;
+        }
+        bool bullet = t.size() > 2 && (t[0] == '-' || t[0] == '*' || t[0] == '+') && t[1] == ' ';
+        size_t d = 0;
+        while (d < t.size() && isdigit((unsigned char)t[d])) d++;
+        bool num = d > 0 && d + 1 < t.size() && t[d] == '.' && t[d + 1] == ' ';
+        if (bullet || num) {
+            flushPara();
+            std::string body = inl(t.substr(bullet ? 2 : d + 2));
+            if (!body.empty()) {
+                Item& it = pushItem(p, K_TEXT);
+                it.text = (bullet ? std::string("\xE2\x80\xA2 ") : t.substr(0, d + 1) + " ") + body;
+                it.size = 20; it.indent = 24 + (lead / 2) * 24; it.gap = 5;
+            }
+            continue;
+        }
+        if (t[0] == '|') {
+            flushPara();
+            if (t.find_first_not_of("|-: \t") == std::string::npos) continue;
+            std::string row, cell;
+            std::istringstream cs(t);
+            while (std::getline(cs, cell, '|')) {
+                std::string c = inl(cell);
+                if (c.empty()) continue;
+                if (!row.empty()) row += "   |   ";
+                row += c;
+            }
+            if (!row.empty()) {
+                Item& it = pushItem(p, K_TEXT);
+                it.text = row; it.size = 18; it.gap = 4; it.col = {225, 225, 225, 255};
+            }
+            continue;
+        }
+        std::string c = inl(t);
+        if (c.empty()) continue;
+        if (!para.empty()) para += " ";
+        para += c;
+    }
+    if (inCode && !code.empty()) {
+        Item& it = pushItem(p, K_TEXT);
+        it.text = code; it.size = 17; it.code = true; it.gap = 12;
+    }
+    flushPara();
 }
 
 // ---------- screens ----------
@@ -495,9 +893,7 @@ static void openRelease(const Release& rel) {
     }
     if (rel.assets.empty()) addText(*p, "Файлов в релизе нет", 20, WHITE, 10);
     addText(*p, "Что нового  (" + day(rel.date) + ")", 24, ACCENT, 10);
-    auto parts = chunks(cleanMarkdown(rel.body), 1200, 12);
-    if (parts.empty()) parts.push_back("Описание релиза отсутствует");
-    for (auto& s : parts) addText(*p, s, 19, WHITE, 10);
+    buildMarkdown(*p, rel.body.empty() ? "Описание релиза отсутствует" : rel.body, "", nullptr);
     pushPage(p);
 }
 
@@ -522,28 +918,20 @@ static void openReleases(const Repo& repo) {
 
 static void openReadme(const Repo& repo) {
     drawMessage("Загрузка README...");
-    std::string readme, err;
-    Page* p = new Page();
-    p->title = "README: " + repo.name;
-    if (httpGet("https://api.github.com/repos/" + repo.name + "/readme", readme, err, "Accept: application/vnd.github.raw+json")) {
-        auto parts = chunks(cleanMarkdown(cut(readme, 30000)), 1500, 40);
-        if (parts.empty()) parts.push_back("README пустой");
-        for (auto& s : parts) addText(*p, s, 19, WHITE, 12);
-    } else {
-        addText(*p, "README не загружен: " + err, 20, WHITE, 10);
-    }
-    pushPage(p);
-}
-
-static void openRepo(const Repo& repo) {
     Page* p = new Page();
     p->title = repo.name;
     Repo copy = repo;
-    addButton(*p, "Установить (релизы)", "", [copy]() { openReleases(copy); });
-    addButton(*p, "Читать README", "", [copy]() { openReadme(copy); });
-    addText(*p, "Звёзд: " + std::to_string(repo.stars) + "     Обновлено: " + day(repo.updated), 20, ACCENT, 10);
-    addText(*p, repo.url, 18, GRAY, 10);
-    addText(*p, repo.desc.empty() ? "Нет описания" : repo.desc, 22, WHITE, 10);
+    p->yAction = [copy]() { openReleases(copy); };
+    std::string md, err;
+    if (httpGet("https://api.github.com/repos/" + repo.name + "/readme", md, err, "Accept: application/vnd.github.raw+json")) {
+        p->loader = std::make_shared<ImgLoader>();
+        buildMarkdown(*p, cut(md, 60000), repo.name, p->loader.get());
+        if (p->items.empty()) addText(*p, "README пустой", 22, WHITE, 10);
+        p->loader->start();
+    } else {
+        addText(*p, "README не загружен: " + err, 22, WHITE, 10);
+        addText(*p, "Нажми Y, чтобы открыть релизы проекта.", 20, ACCENT, 10);
+    }
     pushPage(p);
 }
 
@@ -556,7 +944,8 @@ static Page* buildRepoPage() {
     if (!loadRepos(repos, err)) addText(*p, "Не удалось загрузить список: " + err + "\nПерезапусти приложение", 22, WHITE, 10);
     for (auto& r : repos) {
         Repo copy = r;
-        addButton(*p, r.name, day(r.updated), [copy]() { openRepo(copy); });
+        Item& b = addButton(*p, r.name, day(r.updated), [copy]() { openReadme(copy); });
+        b.yAction = [copy]() { openReleases(copy); };
         if (!r.desc.empty()) addText(*p, cut(r.desc, 200), 17, GRAY, 12);
     }
     layoutPage(*p);
@@ -564,6 +953,11 @@ static Page* buildRepoPage() {
 }
 
 static void tapAt(Page& p, int x, int y) {
+    if (yPill.w > 0 && x >= yPill.x && x < yPill.x + yPill.w && y >= yPill.y && y < yPill.y + yPill.h) {
+        auto act = currentYAction(p);
+        if (act) act();
+        return;
+    }
     if (y < VIEW_TOP || y >= VIEW_BOT || x > 1220) return;
     for (size_t i = 0; i < p.items.size(); i++) {
         Item& it = p.items[i];
@@ -577,23 +971,33 @@ static void tapAt(Page& p, int x, int y) {
     }
 }
 
-int main(int argc, char* argv[]) {
+static int runApp() {
+    logLine("start");
     socketInitializeDefault();
     curl_global_init(CURL_GLOBAL_DEFAULT);
+    logLine("net ok");
     plInitialize(PlServiceType_User);
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&pad);
+    logLine("pl/pad ok");
 
-    SDL_Init(SDL_INIT_VIDEO);
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) { logLine("SDL_Init failed"); return 1; }
+    logLine("sdl ok");
     TTF_Init();
     win = SDL_CreateWindow("GH Browser", 0, 0, SW, SH, 0);
-    ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-    if (!ren) ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
+    if (!win) { logLine("window failed"); return 1; }
+    ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
+    if (!ren) { logLine("renderer failed"); return 1; }
+    logLine("renderer ok");
     SDL_RenderSetLogicalSize(ren, SW, SH);
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-    plGetSharedFontByType(&fontData, PlSharedFontType_Standard);
+    Result frc = plGetSharedFontByType(&fontData, PlSharedFontType_Standard);
+    if (R_FAILED(frc)) logLine("font failed");
+    IMG_Init(IMG_INIT_PNG | IMG_INIT_JPG);
+    logLine("font/img ok");
 
     stackPages.push_back(buildRepoPage());
+    logLine("first page ok");
 
     bool running = true;
     bool touching = false, dragged = false, sbDrag = false;
@@ -612,6 +1016,10 @@ int main(int argc, char* argv[]) {
             delete stackPages.back();
             stackPages.pop_back();
             continue;
+        }
+        if (down & HidNpadButton_Y) {
+            auto act = currentYAction(p);
+            if (act) { act(); continue; }
         }
 
         int dir = 0;
@@ -653,18 +1061,21 @@ int main(int argc, char* argv[]) {
                 }
             } else if (e.type == SDL_FINGERUP && touching) {
                 touching = false;
-                if (!dragged && !sbDrag) {
-                    tapAt(p, (int)(e.tfinger.x * SW), (int)(e.tfinger.y * SH));
-                }
+                if (!dragged && !sbDrag) tapAt(p, (int)(e.tfinger.x * SW), (int)(e.tfinger.y * SH));
+                break;
             }
         }
         if (stackPages.empty()) break;
+        pollImages(*stackPages.back());
         drawPage(*stackPages.back());
+        SDL_Delay(4);
     }
 
     for (auto* pg : stackPages) delete pg;
-    for (auto& kv : texCache) if (kv.second.t) SDL_DestroyTexture(kv.second.t);
+    stackPages.clear();
+    clearTexCache();
     for (auto& kv : fonts) if (kv.second) TTF_CloseFont(kv.second);
+    IMG_Quit();
     TTF_Quit();
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
@@ -672,5 +1083,17 @@ int main(int argc, char* argv[]) {
     plExit();
     curl_global_cleanup();
     socketExit();
+    logLine("exit ok");
     return 0;
+}
+
+int main(int argc, char* argv[]) {
+    try {
+        return runApp();
+    } catch (const std::exception& ex) {
+        logLine((std::string("exception: ") + ex.what()).c_str());
+    } catch (...) {
+        logLine("unknown exception");
+    }
+    return 1;
 }

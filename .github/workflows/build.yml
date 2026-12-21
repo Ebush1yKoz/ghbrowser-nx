@@ -9,7 +9,7 @@ jobs:
       - name: Dependencies
         run: |
           dkp-pacman -Sy --noconfirm || true
-          for p in switch-pkg-config switch-sdl2 switch-sdl2_ttf switch-freetype switch-harfbuzz switch-libpng switch-bzip2 switch-zlib switch-curl switch-mbedtls; do
+          for p in switch-pkg-config switch-sdl2 switch-sdl2_image switch-sdl2_ttf switch-libjpeg-turbo switch-freetype switch-harfbuzz switch-libpng switch-bzip2 switch-zlib switch-curl switch-mbedtls; do
             dkp-pacman -S --noconfirm --needed $p || echo "SKIPPED $p"
           done
           mkdir -p include/nlohmann
