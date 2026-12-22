@@ -53,7 +53,7 @@ static void addHistory(const std::string& q) {
     if (gHistory.size() > 20) gHistory.resize(20);
 }
 
-#define APP_VERSION_STR "0.10.5"
+#define APP_VERSION_STR "0.10.6"
 static bool gQuitRequest = false;
 
 static bool isFavName(const std::string& n) {
@@ -139,6 +139,7 @@ static bool loadSettings() {
 }
 
 static std::string gQuery;
+static int gSort = 0;  // 0 = updated, 1 = best match, 2 = stars
 static std::string searchUrl(int page) {
     std::string q = "Nintendo Switch";
     if (!gQuery.empty()) q += " " + gQuery;
@@ -147,7 +148,8 @@ static std::string searchUrl(int page) {
     std::string enc = e ? e : "nintendo%20switch";
     if (e) curl_free(e);
     if (c) curl_easy_cleanup(c);
-    return "https://api.github.com/search/repositories?q=" + enc + "&sort=updated&order=desc&per_page=50&page=" + std::to_string(page);
+    std::string sortPart = gSort == 0 ? "&sort=updated&order=desc" : (gSort == 2 ? "&sort=stars&order=desc" : "");
+    return "https://api.github.com/search/repositories?q=" + enc + sortPart + "&per_page=50&page=" + std::to_string(page);
 }
 
 static bool askText(const std::string& header, const std::string& initial, std::string& out) {
@@ -328,6 +330,34 @@ static void drawHeart(int cx, int cy, int sz, SDL_Color c) {
                 float y = 0.12f - (py + 0.25f + 0.5f * sy) / sz * 1.2f;
                 float a = x * x + y * y - 1.0f;
                 if (a * a * a - x * x * y * y * y <= 0) cov++;
+            }
+            if (cov) {
+                SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, (Uint8)(c.a * cov / 4));
+                SDL_RenderDrawPoint(ren, cx + px, cy + py);
+            }
+        }
+    }
+}
+
+static void drawStar(int cx, int cy, int r, SDL_Color c) {
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+    float vx[10], vy[10];
+    for (int k = 0; k < 10; k++) {
+        float ang = -1.5707963f + k * 0.6283185f;
+        float rr = (k % 2 == 0) ? (float)r : r * 0.42f;
+        vx[k] = cosf(ang) * rr;
+        vy[k] = sinf(ang) * rr;
+    }
+    for (int py = -r - 1; py <= r + 1; py++) {
+        for (int px = -r - 1; px <= r + 1; px++) {
+            int cov = 0;
+            for (int sy = 0; sy < 2; sy++) for (int sx = 0; sx < 2; sx++) {
+                float x = px + 0.25f + 0.5f * sx, y = py + 0.25f + 0.5f * sy;
+                bool in = false;
+                for (int a = 0, b = 9; a < 10; b = a++) {
+                    if (((vy[a] > y) != (vy[b] > y)) && (x < (vx[b] - vx[a]) * (y - vy[a]) / (vy[b] - vy[a]) + vx[a])) in = !in;
+                }
+                if (in) cov++;
             }
             if (cov) {
                 SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, (Uint8)(c.a * cov / 4));
@@ -622,7 +652,7 @@ static bool loadRepos(std::vector<Repo>& repos, std::string& err, int page = 1) 
         r.stars = (it.contains("stargazers_count") && it["stargazers_count"].is_number()) ? it["stargazers_count"].get<int>() : 0;
         repos.push_back(r);
     }
-    std::stable_sort(repos.begin(), repos.end(), [](const Repo& a, const Repo& b) { return a.updated > b.updated; });
+    if (gSort == 0) std::stable_sort(repos.begin(), repos.end(), [](const Repo& a, const Repo& b) { return a.updated > b.updated; });
     return true;
 }
 
@@ -666,6 +696,7 @@ struct Item {
     std::function<void()> yAction;
     std::string favName;
     bool mark = false;
+    int stars = -1;
     int y = 0, h = 0;
 };
 struct Page {
@@ -689,6 +720,7 @@ static SDL_Rect yPill = {0, 0, 0, 0};
 static SDL_Rect xHint = {0, 0, 0, 0};
 static SDL_Rect minusHint = {0, 0, 0, 0};
 static SDL_Rect zrHint = {0, 0, 0, 0};
+static SDL_Rect zlHint = {0, 0, 0, 0};
 static long long imgBytes = 0;
 static void toast(const std::string& s) { toastText = cut(s, 220); toastUntil = SDL_GetTicks() + 4000; }
 
@@ -750,8 +782,15 @@ static void ensureVisible(Page& p) {
     bool firstBtn = true;
     for (int i = 0; i < p.focus; i++) if (p.items[i].kind == K_BUTTON) firstBtn = false;
     if (firstBtn) p.scroll = 0;
-    else if (it.y < p.scroll + 10) p.scroll = it.y - 10;
-    else if (it.y + BTN_H > p.scroll + vh - 10) p.scroll = it.y + BTN_H - vh + 10;
+    else {
+        int ext = it.y + BTN_H;
+        if (p.focus + 1 < (int)p.items.size()) {
+            Item& nx = p.items[p.focus + 1];
+            if (nx.kind == K_TEXT && nx.h > 0 && nx.h <= 120) ext = nx.y + nx.h - nx.gap;
+        }
+        if (it.y < p.scroll + 10) p.scroll = it.y - 10;
+        else if (ext > p.scroll + vh - 10) p.scroll = ext - vh + 10;
+    }
     clampScroll(p);
 }
 
@@ -936,9 +975,16 @@ static void drawPage(Page& p) {
                 mw = bs + 10;
                 lx += mw;
             }
-            std::string label = fit(it.text, 24, CW - 40 - rw - mw);
+            std::string label = fit(it.text, 24, CW - 40 - rw - mw - (it.stars >= 0 ? 130 : 0));
             Tex t = getText(label, 24, WHITE);
             drawText(label, 24, WHITE, lx, y + (BTN_H - t.h) / 2);
+            if (it.stars >= 0) {
+                int scx = lx + t.w + 22;
+                drawStar(scx, y + BTN_H / 2, 10, {255, 210, 50, 255});
+                std::string ns = std::to_string(it.stars);
+                Tex nt = getText(ns, 20, {255, 210, 50, 255});
+                drawText(ns, 20, {255, 210, 50, 255}, scx + 10 + 8, y + (BTN_H - nt.h) / 2);
+            }
         }
     }
     SDL_RenderSetClipRect(ren, nullptr);
@@ -957,7 +1003,16 @@ static void drawPage(Page& p) {
         vw = vt.w + 16;
         drawText(verLabel, 16, GRAY, SW - 40 - ew - vw + 4, 17 + (38 - vt.h) / 2);
     }
-    drawText(fit(p.titleFn ? p.titleFn() : p.title, 30, SW - 60 - ew - vw - 60), 30, WHITE, 60, 17);
+    int sbw = 0;
+    if (p.hasRepo) {
+        std::string ns = std::to_string(p.repo.stars);
+        Tex nt = getText(ns, 22, WHITE);
+        int sr = 11, rightEdge = SW - 40 - ew - 18;
+        sbw = nt.w + 8 + 2 * sr + 24;
+        drawStar(rightEdge - sr, 17 + 19, sr, {255, 210, 50, 255});
+        drawText(ns, 22, WHITE, rightEdge - 2 * sr - 8 - nt.w, 17 + (38 - nt.h) / 2);
+    }
+    drawText(fit(p.titleFn ? p.titleFn() : p.title, 30, SW - 60 - ew - vw - 60 - sbw), 30, WHITE, 60, 17);
     drawRect(30, 70, SW - 60, 2, {220, 220, 220, 255});
     drawRect(0, VIEW_BOT + 8, SW, SH - VIEW_BOT, {45, 45, 45, 255});
     drawRect(30, VIEW_BOT + 13, SW - 60, 2, {220, 220, 220, 255});
@@ -966,6 +1021,7 @@ static void drawPage(Page& p) {
     xHint = {0, 0, 0, 0};
     minusHint = {0, 0, 0, 0};
     zrHint = {0, 0, 0, 0};
+    zlHint = {0, 0, 0, 0};
     bool mainPg = stackPages.size() == 1;
     struct Hint { std::string key, label; int heart; };
     std::vector<Hint> hints;
@@ -977,6 +1033,7 @@ static void drawPage(Page& p) {
         hints.push_back({"X", T("Поиск", "Search"), -1});
         hints.push_back({"ZR", T("Избранное", "Favorites"), -1});
         hints.push_back({"-", T("Настройки", "Settings"), -1});
+        hints.push_back({"ZL", T("Сортировка", "Sort"), -1});
     } else if (p.favMode == 1) {
         bool fv = isFavName(p.repo.name);
         hints.push_back({"X", fv ? T("Из избранного", "Unfavorite") : T("В избранное", "Favorite"), fv ? 1 : 0});
@@ -985,25 +1042,27 @@ static void drawPage(Page& p) {
     }
     for (auto& h : hints) {
         int startX = hx;
-        Tex kt = getText(h.key, 20, WHITE);
-        drawText(h.key, 20, WHITE, hx, 678);
+        int hf = mainPg ? 18 : 20, hg = mainPg ? 18 : 26;
+        Tex kt = getText(h.key, hf, WHITE);
+        drawText(h.key, hf, WHITE, hx, 678 + (20 - hf));
         hx += kt.w + 8;
         if (h.heart >= 0) {
             drawHeart(hx + 10, 690, 10, h.heart ? SDL_Color{255, 210, 50, 255} : SDL_Color{235, 235, 235, 255});
             hx += 28;
         }
-        Tex lt = getText(h.label, 20, WHITE);
-        drawText(h.label, 20, WHITE, hx, 678);
+        Tex lt = getText(h.label, hf, WHITE);
+        drawText(h.label, hf, WHITE, hx, 678 + (20 - hf));
         hx += lt.w;
         SDL_Rect r = {startX - 8, 668, hx - startX + 16, 36};
         if (h.key == "X") xHint = r;
         if (h.key == "-") minusHint = r;
         if (h.key == "ZR") zrHint = r;
-        hx += 26;
+        if (h.key == "ZL" && mainPg) zlHint = r;
+        hx += hg;
     }
     yPill = {0, 0, 0, 0};
     if (currentYAction(p)) {
-        std::string label = T("Y  Скачать (релизы)", "Y  Download (releases)");
+        std::string label = mainPg ? T("Y  Релизы", "Y  Releases") : T("Y  Скачать (релизы)", "Y  Download (releases)");
         Tex t = getText(label, 22, WHITE);
         int w = t.w + 36;
         yPill = {SW - 40 - w, 664, w, 44};
@@ -1319,6 +1378,7 @@ static void appendRepos(Page& p, const std::vector<Repo>& repos, RepoState& st) 
         Repo copy = r;
         Item& b = addButton(p, r.name, fmtTime(r.updated), [copy]() { openReadme(copy); });
         b.yAction = [copy]() { openReleases(copy); };
+        if (gSort == 2) b.stars = r.stars;
         if (!r.desc.empty()) addText(p, cut(r.desc, 200), 20, GRAY, 12);
     }
 }
@@ -1329,7 +1389,9 @@ static Page* buildRepoPage() {
     p->titleFn = []() {
         std::string base = "Nintendo Switch";
         if (!gQuery.empty()) base += " " + gQuery;
-        return "GitHub: " + base + T(" (по дате обновления)", " (by last update)");
+        std::string sn = gSort == 0 ? T(" (по дате обновления)", " (by last update)")
+                       : (gSort == 1 ? T(" (по лучшему совпадению)", " (best match)") : T(" (по звёздам)", " (by stars)"));
+        return "GitHub: " + base + sn;
     };
     auto st = std::make_shared<RepoState>();
     std::vector<Repo> repos;
@@ -1356,6 +1418,14 @@ static Page* buildRepoPage() {
     };
     layoutPage(*p);
     return p;
+}
+
+static void cycleSort() {
+    gSort = (gSort + 1) % 3;
+    drawMessage(T("Сортировка...", "Sorting..."));
+    Page* np = buildRepoPage();
+    delete stackPages[0];
+    stackPages[0] = np;
 }
 
 static std::function<void()> deferred;
@@ -1638,6 +1708,10 @@ static void refreshFavDates() {
                                     changed = true;
                                 }
                             }
+                            if (it.contains("stargazers_count") && it["stargazers_count"].is_number()) {
+                                int ns = it["stargazers_count"].get<int>();
+                                if (ns != f.stars) { f.stars = ns; changed = true; }
+                            }
                             std::string d = S(it, "description");
                             if (d != f.desc) { f.desc = d; changed = true; }
                         }
@@ -1706,6 +1780,10 @@ static void tapAt(Page& p, int x, int y) {
     if (xHint.w > 0 && x >= xHint.x && x < xHint.x + xHint.w && y >= xHint.y && y < xHint.y + xHint.h) {
         if (stackPages.size() == 1) deferred = []() { pushPage(buildSearchPage(gQuery, false)); };
         else if (p.favMode) deferred = []() { favAction(*stackPages.back()); };
+        return;
+    }
+    if (zlHint.w > 0 && stackPages.size() == 1 && x >= zlHint.x && x < zlHint.x + zlHint.w && y >= zlHint.y && y < zlHint.y + zlHint.h) {
+        deferred = []() { cycleSort(); };
         return;
     }
     if (zrHint.w > 0 && stackPages.size() == 1 && x >= zrHint.x && x < zrHint.x + zrHint.w && y >= zrHint.y && y < zrHint.y + zrHint.h) {
@@ -1811,6 +1889,11 @@ static int runApp() {
         if ((down & HidNpadButton_ZL) && p.favMode == 2 && stackPages.size() > 1) {
             delete stackPages.back();
             stackPages.pop_back();
+            continue;
+        }
+        if ((down & HidNpadButton_ZL) && stackPages.size() == 1) {
+            cycleSort();
+            vel = 0;
             continue;
         }
         if ((down & HidNpadButton_ZR) && stackPages.size() == 1) {
