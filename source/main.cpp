@@ -44,6 +44,7 @@ static int gLang = 0;  // 0 = ru, 1 = en
 static std::string T(const char* ru, const char* en) { return gLang == 0 ? std::string(ru) : std::string(en); }
 
 static std::vector<Repo> gFavs;
+static std::set<std::string> gFavFresh;
 static std::vector<std::string> gHistory;
 static void addHistory(const std::string& q) {
     if (q.empty()) return;
@@ -52,7 +53,7 @@ static void addHistory(const std::string& q) {
     if (gHistory.size() > 20) gHistory.resize(20);
 }
 
-#define APP_VERSION_STR "0.10.4"
+#define APP_VERSION_STR "0.10.5"
 static bool gQuitRequest = false;
 
 static bool isFavName(const std::string& n) {
@@ -200,6 +201,11 @@ static std::string fmtTime(const std::string& iso) {
     }
     snprintf(b, sizeof(b), "%04d-%02d-%02d %02d:%02d UTC", Y, M, D, h, mi);
     return b;
+}
+
+static std::string minIso(const std::string& iso) {
+    if (iso.size() < 16) return iso;
+    return iso.substr(0, 16) + ":00Z";
 }
 
 static std::string mb(long long b) {
@@ -616,6 +622,7 @@ static bool loadRepos(std::vector<Repo>& repos, std::string& err, int page = 1) 
         r.stars = (it.contains("stargazers_count") && it["stargazers_count"].is_number()) ? it["stargazers_count"].get<int>() : 0;
         repos.push_back(r);
     }
+    std::stable_sort(repos.begin(), repos.end(), [](const Repo& a, const Repo& b) { return a.updated > b.updated; });
     return true;
 }
 
@@ -658,6 +665,7 @@ struct Item {
     std::function<void()> action;
     std::function<void()> yAction;
     std::string favName;
+    bool mark = false;
     int y = 0, h = 0;
 };
 struct Page {
@@ -915,9 +923,22 @@ static void drawPage(Page& p) {
                 rw = t.w + 30;
                 drawText(it.right, 20, ACCENT, X0 + CW - 20 - t.w, y + (BTN_H - t.h) / 2);
             }
-            std::string label = fit(it.text, 24, CW - 40 - rw);
+            int lx = X0 + 20, mw = 0;
+            if (it.mark) {
+                int bs = 28, bx = X0 + 18, by = y + (BTN_H - bs) / 2, cx = bx + bs / 2, cy = by + bs / 2;
+                fillRound(bx, by, bs, bs, bs / 2, {60, 200, 90, 255});
+                SDL_SetRenderDrawColor(ren, 255, 255, 255, 255);
+                for (int d = -1; d <= 0; d++) {
+                    SDL_RenderDrawLine(ren, cx + d, cy + 8, cx + d, cy - 7);
+                    SDL_RenderDrawLine(ren, cx + d, cy - 8, cx - 7 + d, cy);
+                    SDL_RenderDrawLine(ren, cx + d, cy - 8, cx + 7 + d, cy);
+                }
+                mw = bs + 10;
+                lx += mw;
+            }
+            std::string label = fit(it.text, 24, CW - 40 - rw - mw);
             Tex t = getText(label, 24, WHITE);
-            drawText(label, 24, WHITE, X0 + 20, y + (BTN_H - t.h) / 2);
+            drawText(label, 24, WHITE, lx, y + (BTN_H - t.h) / 2);
         }
     }
     SDL_RenderSetClipRect(ren, nullptr);
@@ -1215,7 +1236,9 @@ static void toggleFav(const Repo& r) {
         gFavs.erase(std::remove_if(gFavs.begin(), gFavs.end(), [&](const Repo& x) { return x.name == r.name; }), gFavs.end());
         saveFavs(T("Удалено из избранного", "Removed from favorites"));
     } else {
-        gFavs.insert(gFavs.begin(), r);
+        Repo nr = r;
+        nr.updated = minIso(nr.updated);
+        gFavs.insert(gFavs.begin(), nr);
         saveFavs(T("Добавлено в избранное", "Added to favorites"));
     }
 }
@@ -1586,6 +1609,7 @@ static std::string lowerStr(std::string x) {
 
 static void refreshFavDates() {
     bool changed = false;
+    gFavFresh.clear();
     size_t i = 0;
     int req = 0;
     while (i < gFavs.size() && req < 8) {
@@ -1606,7 +1630,14 @@ static void refreshFavDates() {
                     for (auto& f : gFavs) {
                         if (lowerStr(f.name) == nm) {
                             std::string u = S(it, "pushed_at");
-                            if (!u.empty() && u != f.updated) { f.updated = u; changed = true; }
+                            if (!u.empty()) {
+                                std::string n16 = u.substr(0, 16), o16 = f.updated.substr(0, 16);
+                                if (n16 != o16) {
+                                    if (n16 > o16) gFavFresh.insert(lowerStr(f.name));
+                                    f.updated = minIso(u);
+                                    changed = true;
+                                }
+                            }
                             std::string d = S(it, "description");
                             if (d != f.desc) { f.desc = d; changed = true; }
                         }
@@ -1631,6 +1662,7 @@ static Page* buildFavPage() {
         Item& b = addButton(*p, r.name, fmtTime(r.updated), [copy]() { openReadme(copy); });
         b.yAction = [copy]() { openReleases(copy); };
         b.favName = r.name;
+        b.mark = gFavFresh.count(lowerStr(r.name)) > 0;
         if (!r.desc.empty()) addText(*p, cut(r.desc, 200), 20, GRAY, 12);
     }
     if (list.empty()) addText(*p, T("Список избранного пуст. Открой репозиторий и нажми X.", "Favorites are empty. Open a repository and press X."), 22, WHITE, 10);
