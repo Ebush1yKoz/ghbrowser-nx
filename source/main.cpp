@@ -52,7 +52,7 @@ static void addHistory(const std::string& q) {
     if (gHistory.size() > 20) gHistory.resize(20);
 }
 
-#define APP_VERSION_STR "0.10.3"
+#define APP_VERSION_STR "0.10.4"
 static bool gQuitRequest = false;
 
 static bool isFavName(const std::string& n) {
@@ -216,7 +216,7 @@ static void logLine(const char* s) {
 
 // ---------- SDL basics ----------
 static const int SW = 1280, SH = 720;
-static const int VIEW_TOP = 85, VIEW_BOT = 641, X0 = 40, CW = 1176, BTN_H = 54;
+static const int VIEW_TOP = 85, VIEW_BOT = 641, X0 = 40, CW = 1176, BTN_H = 46;
 static const SDL_Color WHITE = {255, 255, 255, 255};
 static const SDL_Color GRAY = {170, 170, 170, 255};
 static const SDL_Color ACCENT = {110, 200, 255, 255};
@@ -1000,11 +1000,11 @@ static void drawPage(Page& p) {
     }
 
     if (SDL_GetTicks() < toastUntil) {
-        Tex t = getText(toastText, 44, WHITE, 1100);
-        int bw = t.w + 50, bh = t.h + 30;
-        int bx = (SW - bw) / 2, by = VIEW_BOT - bh - 20;
-        fillRound(bx, by, bw, bh, 20, {20, 20, 20, 240});
-        drawText(toastText, 44, WHITE, bx + 25, by + 15, 1100);
+        Tex t = getText(toastText, 35, WHITE, 1100);
+        int bw = t.w + 44, bh = t.h + 26;
+        int bx = (SW - bw) / 2, by = VIEW_BOT - bh - 70;
+        fillRound(bx, by, bw, bh, 18, {20, 20, 20, 192});
+        drawText(toastText, 35, WHITE, bx + 22, by + 13, 1100);
     }
     SDL_RenderPresent(ren);
 }
@@ -1296,7 +1296,7 @@ static void appendRepos(Page& p, const std::vector<Repo>& repos, RepoState& st) 
         Repo copy = r;
         Item& b = addButton(p, r.name, fmtTime(r.updated), [copy]() { openReadme(copy); });
         b.yAction = [copy]() { openReleases(copy); };
-        if (!r.desc.empty()) addText(p, cut(r.desc, 200), 17, GRAY, 12);
+        if (!r.desc.empty()) addText(p, cut(r.desc, 200), 20, GRAY, 12);
     }
 }
 
@@ -1631,7 +1631,7 @@ static Page* buildFavPage() {
         Item& b = addButton(*p, r.name, fmtTime(r.updated), [copy]() { openReadme(copy); });
         b.yAction = [copy]() { openReleases(copy); };
         b.favName = r.name;
-        if (!r.desc.empty()) addText(*p, cut(r.desc, 200), 17, GRAY, 12);
+        if (!r.desc.empty()) addText(*p, cut(r.desc, 200), 20, GRAY, 12);
     }
     if (list.empty()) addText(*p, T("Список избранного пуст. Открой репозиторий и нажми X.", "Favorites are empty. Open a repository and press X."), 22, WHITE, 10);
     layoutPage(*p);
