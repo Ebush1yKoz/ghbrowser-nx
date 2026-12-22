@@ -8,6 +8,14 @@
   Find homebrew on GitHub, read READMEs and download release files straight to your microSD card, right from your console.
 </p>
 
+## Screenshots
+
+<p align="center">
+  <img src="screenshots/list.jpg" width="32%">
+  <img src="screenshots/readme.jpg" width="32%">
+  <img src="screenshots/releases.jpg" width="32%">
+</p>
+
 <p align="center">
   <b>English</b> | <a href="README.ru.md">Русский</a>
 </p>

@@ -8,6 +8,14 @@
   Ищи homebrew на GitHub, читай README и скачивай файлы релизов прямо на microSD, не отходя от консоли.
 </p>
 
+## Screenshots
+
+<p align="center">
+  <img src="screenshots/list.jpg" width="32%">
+  <img src="screenshots/readme.jpg" width="32%">
+  <img src="screenshots/releases.jpg" width="32%">
+</p>
+
 <p align="center">
   <a href="README.md">English</a> | <b>Русский</b>
 </p>
