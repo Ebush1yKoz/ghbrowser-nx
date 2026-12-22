@@ -53,7 +53,7 @@ static void addHistory(const std::string& q) {
     if (gHistory.size() > 20) gHistory.resize(20);
 }
 
-#define APP_VERSION_STR "0.10.7"
+#define APP_VERSION_STR "0.10.8"
 static bool gQuitRequest = false;
 
 static bool isFavName(const std::string& n) {
@@ -378,11 +378,13 @@ static void drawHintIcon(int id, int cx, int cy, SDL_Color c) {
         }
         for (int k = 0; k < 8; k++) { px(3 + k, 3 + k); px(4 + k, 3 + k); px(3 + k, 4 + k); }
     } else if (id == 4) {
-        for (int y = -11; y <= 11; y++) for (int x = -11; x <= 11; x++) {
-            float d = sqrtf((float)(x * x + y * y));
-            float th = atan2f((float)y, (float)x);
-            bool tooth = sinf(8.0f * th) > 0.0f;
-            if ((d <= 7.0f && d >= 3.0f) || (d > 7.0f && d <= 10.5f && tooth)) px(x, y);
+        for (int y = -12; y <= 12; y++) for (int x = -12; x <= 12; x++) {
+            float dh = sqrtf((float)((x - 5) * (x - 5) + (y + 5) * (y + 5)));
+            float u = ((x - 5) - (y + 5)) * 0.7071f, v = ((x - 5) + (y + 5)) * 0.7071f;
+            bool head = dh <= 6.4f && !(u > 1.0f && fabsf(v) < 2.4f);
+            float lt = ((x + 8) - (y - 8)) * 0.7071f, ld = ((x + 8) + (y - 8)) * 0.7071f;
+            bool handle = fabsf(ld) <= 1.9f && lt >= 0.0f && lt <= 14.0f;
+            if (head || handle) px(x, y);
         }
     } else if (id == 5) {
         for (int d = -1; d <= 0; d++) {
@@ -396,8 +398,14 @@ static void drawHintIcon(int id, int cx, int cy, SDL_Color c) {
             for (int y = -10; y <= 2; y++) px(d, y);
             for (int k = 0; k <= 7; k++) { px(d - k, -5 + k); px(d + k, -5 + k); }
         }
-        for (int x = -10; x <= 10; x++) for (int dy = 0; dy < 3; dy++) px(x, 8 + dy);
-        for (int y = 5; y <= 10; y++) for (int dx = 0; dx < 3; dx++) { px(-10 + dx, y); px(8 + dx, y); }
+        for (int x = -10; x <= 10; x++) for (int dy = 0; dy < 3; dy++) px(x, 7 + dy);
+    } else if (id == 7) {
+        for (int y = -11; y <= 11; y++) for (int x = -11; x <= 11; x++) {
+            float d = sqrtf((float)(x * x + y * y));
+            float th = atan2f((float)y, (float)x);
+            if (d >= 5.4f && d <= 8.0f && !(th >= -1.15f && th <= -0.1f)) px(x, y);
+        }
+        for (int row = 0; row <= 5; row++) for (int x = 4 + row / 2; x <= 11 - row / 2; x++) px(x, -1 - row);
     }
 }
 
@@ -1065,8 +1073,7 @@ static void drawPage(Page& p) {
         hints.push_back({"ZR", T("Избранное", "Favorites"), 2});
         hints.push_back({"X", T("Поиск", "Search"), 3});
         hints.push_back({"L/R", T("Страница", "Page"), -1});
-        hints.push_back({"B", T("Обновить", "Refresh"), -1});
-        hints.push_back({"A", T("Открыть", "Open"), -1});
+        hints.push_back({"B", T("Обновить", "Refresh"), 7});
     } else {
         hints.push_back({"A", T("Открыть", "Open"), -1});
         hints.push_back({p.favMode == 2 ? "B/ZL" : "B", T("Назад", "Back"), -1});
@@ -1085,14 +1092,15 @@ static void drawPage(Page& p) {
         Tex kt = getText(h.key, hf, WHITE);
         drawText(h.key, hf, WHITE, hx, 678 + (20 - hf));
         hx += kt.w + 8;
-        if (h.heart >= 0) {
-            if (h.heart <= 2) drawHeart(hx + 10, 690, 10, h.heart != 0 ? SDL_Color{255, 210, 50, 255} : SDL_Color{235, 235, 235, 255});
-            else drawHintIcon(h.heart, hx + 11, 690, {235, 235, 235, 255});
-            hx += 28;
-        }
         Tex lt = getText(h.label, hf, WHITE);
         drawText(h.label, hf, WHITE, hx, 678 + (20 - hf));
         hx += lt.w;
+        if (h.heart >= 0) {
+            hx += 8;
+            if (h.heart <= 2) drawHeart(hx + 10, 690, 10, h.heart != 0 ? SDL_Color{255, 210, 50, 255} : SDL_Color{235, 235, 235, 255});
+            else drawHintIcon(h.heart, hx + 11, 690, {235, 235, 235, 255});
+            hx += 22;
+        }
         SDL_Rect r = {startX - 8, 668, hx - startX + 16, 36};
         if (h.key == "X") xHint = r;
         if (h.key == "-") minusHint = r;
@@ -1105,15 +1113,15 @@ static void drawPage(Page& p) {
         std::string label = mainPg ? T("Релизы", "Releases") : T("Скачать (релизы)", "Download (releases)");
         Tex t = getText(label, 22, WHITE);
         Tex yk = getText("Y", 22, WHITE);
-        int w = yk.w + 8 + 28 + t.w + 36;
+        int w = yk.w + 8 + t.w + 8 + 22 + 36;
         yPill = {SW - 40 - w, 664, w, 44};
         fillRound(yPill.x, yPill.y, yPill.w, yPill.h, 12, {80, 80, 80, 255});
         int tx = yPill.x + 18;
         drawText("Y", 22, WHITE, tx, yPill.y + (yPill.h - yk.h) / 2);
         tx += yk.w + 8;
-        drawHintIcon(6, tx + 11, yPill.y + yPill.h / 2, {235, 235, 235, 255});
-        tx += 28;
         drawText(label, 22, WHITE, tx, yPill.y + (yPill.h - t.h) / 2);
+        tx += t.w + 8;
+        drawHintIcon(6, tx + 11, yPill.y + yPill.h / 2, {235, 235, 235, 255});
     }
 
     int vh = VIEW_BOT - VIEW_TOP;
