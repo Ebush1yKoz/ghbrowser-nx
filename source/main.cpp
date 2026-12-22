@@ -53,7 +53,7 @@ static void addHistory(const std::string& q) {
     if (gHistory.size() > 20) gHistory.resize(20);
 }
 
-#define APP_VERSION_STR "0.10.6"
+#define APP_VERSION_STR "0.10.7"
 static bool gQuitRequest = false;
 
 static bool isFavName(const std::string& n) {
@@ -364,6 +364,40 @@ static void drawStar(int cx, int cy, int r, SDL_Color c) {
                 SDL_RenderDrawPoint(ren, cx + px, cy + py);
             }
         }
+    }
+}
+
+static void drawHintIcon(int id, int cx, int cy, SDL_Color c) {
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, c.a);
+    auto px = [&](int x, int y) { SDL_RenderDrawPoint(ren, cx + x, cy + y); };
+    if (id == 3) {
+        for (int y = -10; y <= 10; y++) for (int x = -10; x <= 10; x++) {
+            float d = sqrtf((float)((x + 2) * (x + 2) + (y + 2) * (y + 2)));
+            if (d <= 7.0f && d >= 4.6f) px(x, y);
+        }
+        for (int k = 0; k < 8; k++) { px(3 + k, 3 + k); px(4 + k, 3 + k); px(3 + k, 4 + k); }
+    } else if (id == 4) {
+        for (int y = -11; y <= 11; y++) for (int x = -11; x <= 11; x++) {
+            float d = sqrtf((float)(x * x + y * y));
+            float th = atan2f((float)y, (float)x);
+            bool tooth = sinf(8.0f * th) > 0.0f;
+            if ((d <= 7.0f && d >= 3.0f) || (d > 7.0f && d <= 10.5f && tooth)) px(x, y);
+        }
+    } else if (id == 5) {
+        for (int d = -1; d <= 0; d++) {
+            for (int y = -9; y <= 7; y++) px(-8 + d, y);
+            for (int k = 0; k <= 5; k++) { px(-8 + d - k, 2 + k); px(-8 + d + k, 2 + k); }
+        }
+        int widths[3] = {16, 11, 6};
+        for (int r = 0; r < 3; r++) for (int dy = 0; dy < 3; dy++) for (int x = 0; x < widths[r]; x++) px(-2 + x, -8 + r * 7 + dy);
+    } else if (id == 6) {
+        for (int d = -1; d <= 1; d++) {
+            for (int y = -10; y <= 2; y++) px(d, y);
+            for (int k = 0; k <= 7; k++) { px(d - k, -5 + k); px(d + k, -5 + k); }
+        }
+        for (int x = -10; x <= 10; x++) for (int dy = 0; dy < 3; dy++) px(x, 8 + dy);
+        for (int y = 5; y <= 10; y++) for (int dx = 0; dx < 3; dx++) { px(-10 + dx, y); px(8 + dx, y); }
     }
 }
 
@@ -1025,15 +1059,20 @@ static void drawPage(Page& p) {
     bool mainPg = stackPages.size() == 1;
     struct Hint { std::string key, label; int heart; };
     std::vector<Hint> hints;
-    hints.push_back({"A", T("Открыть", "Open"), -1});
-    if (mainPg) hints.push_back({"B", T("Обновить", "Refresh"), -1});
-    else hints.push_back({p.favMode == 2 ? "B/ZL" : "B", T("Назад", "Back"), -1});
-    hints.push_back({"L/R", T("Страница", "Page"), -1});
     if (mainPg) {
-        hints.push_back({"X", T("Поиск", "Search"), -1});
-        hints.push_back({"ZR", T("Избранное", "Favorites"), -1});
-        hints.push_back({"-", T("Настройки", "Settings"), -1});
-        hints.push_back({"ZL", T("Сортировка", "Sort"), -1});
+        hints.push_back({"-", T("Настройки", "Settings"), 4});
+        hints.push_back({"ZL", T("Сортировка", "Sort"), 5});
+        hints.push_back({"ZR", T("Избранное", "Favorites"), 2});
+        hints.push_back({"X", T("Поиск", "Search"), 3});
+        hints.push_back({"L/R", T("Страница", "Page"), -1});
+        hints.push_back({"B", T("Обновить", "Refresh"), -1});
+        hints.push_back({"A", T("Открыть", "Open"), -1});
+    } else {
+        hints.push_back({"A", T("Открыть", "Open"), -1});
+        hints.push_back({p.favMode == 2 ? "B/ZL" : "B", T("Назад", "Back"), -1});
+        hints.push_back({"L/R", T("Страница", "Page"), -1});
+    }
+    if (mainPg) {
     } else if (p.favMode == 1) {
         bool fv = isFavName(p.repo.name);
         hints.push_back({"X", fv ? T("Из избранного", "Unfavorite") : T("В избранное", "Favorite"), fv ? 1 : 0});
@@ -1042,12 +1081,13 @@ static void drawPage(Page& p) {
     }
     for (auto& h : hints) {
         int startX = hx;
-        int hf = mainPg ? 18 : 20, hg = mainPg ? 18 : 26;
+        int hf = mainPg ? 18 : 20, hg = mainPg ? 16 : 26;
         Tex kt = getText(h.key, hf, WHITE);
         drawText(h.key, hf, WHITE, hx, 678 + (20 - hf));
         hx += kt.w + 8;
         if (h.heart >= 0) {
-            drawHeart(hx + 10, 690, 10, h.heart ? SDL_Color{255, 210, 50, 255} : SDL_Color{235, 235, 235, 255});
+            if (h.heart <= 2) drawHeart(hx + 10, 690, 10, h.heart != 0 ? SDL_Color{255, 210, 50, 255} : SDL_Color{235, 235, 235, 255});
+            else drawHintIcon(h.heart, hx + 11, 690, {235, 235, 235, 255});
             hx += 28;
         }
         Tex lt = getText(h.label, hf, WHITE);
@@ -1062,12 +1102,18 @@ static void drawPage(Page& p) {
     }
     yPill = {0, 0, 0, 0};
     if (currentYAction(p)) {
-        std::string label = mainPg ? T("Y  Релизы", "Y  Releases") : T("Y  Скачать (релизы)", "Y  Download (releases)");
+        std::string label = mainPg ? T("Релизы", "Releases") : T("Скачать (релизы)", "Download (releases)");
         Tex t = getText(label, 22, WHITE);
-        int w = t.w + 36;
+        Tex yk = getText("Y", 22, WHITE);
+        int w = yk.w + 8 + 28 + t.w + 36;
         yPill = {SW - 40 - w, 664, w, 44};
         fillRound(yPill.x, yPill.y, yPill.w, yPill.h, 12, {80, 80, 80, 255});
-        drawText(label, 22, WHITE, yPill.x + 18, yPill.y + (yPill.h - t.h) / 2);
+        int tx = yPill.x + 18;
+        drawText("Y", 22, WHITE, tx, yPill.y + (yPill.h - yk.h) / 2);
+        tx += yk.w + 8;
+        drawHintIcon(6, tx + 11, yPill.y + yPill.h / 2, {235, 235, 235, 255});
+        tx += 28;
+        drawText(label, 22, WHITE, tx, yPill.y + (yPill.h - t.h) / 2);
     }
 
     int vh = VIEW_BOT - VIEW_TOP;
@@ -1378,7 +1424,7 @@ static void appendRepos(Page& p, const std::vector<Repo>& repos, RepoState& st) 
         Repo copy = r;
         Item& b = addButton(p, r.name, fmtTime(r.updated), [copy]() { openReadme(copy); });
         b.yAction = [copy]() { openReleases(copy); };
-        if (gSort == 2) b.stars = r.stars;
+        if (r.stars > 0) b.stars = r.stars;
         if (!r.desc.empty()) addText(p, cut(r.desc, 200), 20, GRAY, 12);
     }
 }
@@ -1405,7 +1451,7 @@ static Page* buildRepoPage() {
     appendRepos(*p, repos, *st);
     p->loadMore = [st](Page& pg) -> bool {
         if (!st->more) { toast(T("Больше репозиториев нет", "No more repositories")); return false; }
-        drawMessage(T("Загрузка ещё репозиториев...", "Loading more repositories..."));
+        drawMessage(T("Загрузка списка репозиториев...", "Loading more repositories..."));
         std::vector<Repo> more;
         std::string e;
         if (!loadRepos(more, e, st->nextPage)) { toast(T("Ошибка загрузки: ", "Load error: ") + e); return false; }
@@ -1736,6 +1782,7 @@ static Page* buildFavPage() {
         Item& b = addButton(*p, r.name, fmtTime(r.updated), [copy]() { openReadme(copy); });
         b.yAction = [copy]() { openReleases(copy); };
         b.favName = r.name;
+        if (r.stars > 0) b.stars = r.stars;
         b.mark = gFavFresh.count(lowerStr(r.name)) > 0;
         if (!r.desc.empty()) addText(*p, cut(r.desc, 200), 20, GRAY, 12);
     }
