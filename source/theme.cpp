@@ -14,6 +14,9 @@ static const Palette PAL_GITHUB_DARK = {
     {22,  27,  34, 255}, // cardBg (#161b22)
     {29,  38,  51, 255}, // cardFocusBg
     {48,  54,  61, 255}, // cardBorder (#30363d)
+    {21,  33,  48, 255}, // primaryBg (calm deep GitHub blue-slate)
+    {28,  46,  68, 255}, // primaryFocusBg
+    {56, 118, 196, 255}, // primaryBorder
     {88, 166, 255, 255}, // focusRing (#58a6ff)
     {17,  22,  29, 255}, // tabBarBg
     {31, 111, 235,  48}, // tabActiveBg
@@ -45,6 +48,9 @@ static const Palette PAL_SWITCH_DARK = {
     {58,  58,  58, 255}, // cardBg
     {70,  75,  78, 255}, // cardFocusBg
     {80,  80,  80, 255}, // cardBorder
+    {49,  64,  68, 255}, // primaryBg (calm dark Horizon teal-slate)
+    {56,  78,  84, 255}, // primaryFocusBg
+    { 0, 165, 180, 255}, // primaryBorder
     { 0, 218, 232, 255}, // focusRing (Switch Cyan)
     {40,  40,  40, 255}, // tabBarBg
     { 0, 218, 232,  42}, // tabActiveBg

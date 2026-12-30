@@ -131,7 +131,7 @@ static int cancelXferCb(void* p, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
 }
 
 static void setupBaseCurl(CURL* c, long connectTimeoutSec = 10, long totalTimeoutSec = 22) {
-    curl_easy_setopt(c, CURLOPT_USERAGENT, "ghbrowser-nx/0.11.2");
+    curl_easy_setopt(c, CURLOPT_USERAGENT, "ghbrowser-nx/0.11.3");
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, ""); // Enable gzip/deflate transparent decompression
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);

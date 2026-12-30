@@ -29,7 +29,7 @@
 
 using json = nlohmann::json;
 
-#define APP_VERSION_STR "0.11.2"
+#define APP_VERSION_STR "0.11.3"
 
 // ---------- Data Models ----------
 
@@ -191,34 +191,49 @@ enum CategoryId {
     CAT_ALL        = 0,
     CAT_RELEASES   = 1,
     CAT_PORTS      = 2,
-    CAT_OVERLAYS   = 3,
-    CAT_ATMOSPHERE = 4,
-    CAT_HOMEBREW   = 5,
-    NUM_CATEGORIES = 6
+    CAT_HOMEBREW   = 3,
+    NUM_CATEGORIES = 4
 };
 
 static std::string categoryLabel(int idx) {
     switch (idx) {
-        case CAT_ALL:        return T("Все Switch", "All Switch");
-        case CAT_RELEASES:   return T("С релизами", "With Releases");
-        case CAT_PORTS:      return T("Игры / Порты", "Games / Ports");
-        case CAT_OVERLAYS:   return T("Оверлеи", "Overlays");
-        case CAT_ATMOSPHERE: return "Atmosphere";
-        case CAT_HOMEBREW:   return T("Утилиты", "Homebrew");
+        case CAT_ALL:      return T("Все Switch", "All Switch");
+        case CAT_RELEASES: return T("С релизами", "With Releases");
+        case CAT_PORTS:    return T("Игры / Порты", "Games / Ports");
+        case CAT_HOMEBREW: return "Homebrew";
     }
     return "Switch";
 }
 
 static std::string categoryBaseQuery(int idx) {
     switch (idx) {
-        case CAT_ALL:        return "Nintendo Switch";
-        case CAT_RELEASES:   return "Nintendo Switch nro";
-        case CAT_PORTS:      return "Nintendo Switch port";
-        case CAT_OVERLAYS:   return "Nintendo Switch overlay";
-        case CAT_ATMOSPHERE: return "Nintendo Switch atmosphere";
-        case CAT_HOMEBREW:   return "Nintendo Switch homebrew";
+        case CAT_ALL:      return "Nintendo Switch";
+        case CAT_RELEASES: return "Nintendo Switch nro";
+        case CAT_PORTS:    return "Nintendo Switch port";
+        case CAT_HOMEBREW: return "Nintendo Switch homebrew";
     }
     return "Nintendo Switch";
+}
+
+static bool hasWordCI(const std::string& hayLower, const char* word) {
+    size_t wlen = std::strlen(word);
+    size_t pos = 0;
+    while ((pos = hayLower.find(word, pos)) != std::string::npos) {
+        bool leftOk = (pos == 0) || !std::isalnum((unsigned char)hayLower[pos - 1]);
+        bool rightOk = (pos + wlen >= hayLower.size()) || !std::isalnum((unsigned char)hayLower[pos + wlen]);
+        if (leftOk && rightOk) return true;
+        pos += wlen;
+    }
+    return false;
+}
+
+static bool isLikelyGamePort(const Repo& r) {
+    std::string blob = lowerStr(r.name + " " + r.desc);
+    for (const auto& tp : r.topics) blob += " " + lowerStr(tp);
+    if (hasWordCI(blob, "port") || hasWordCI(blob, "ports") || hasWordCI(blob, "ported")) return true;
+    if (blob.find("recompil") != std::string::npos || blob.find("decomp") != std::string::npos) return true;
+    if (hasWordCI(blob, "remake")) return true;
+    return false;
 }
 
 // ---------- Version Comparison ----------
@@ -941,10 +956,11 @@ static bool fetchReposGraphQL(const FeedQueryParams& qp, std::vector<Repo>& repo
     if (qp.sort == 0) q += " sort:updated-desc";
     else if (qp.sort == 1) q += " sort:stars-desc";
 
+    int pageSz = (!qp.globalSearch && (qp.category == CAT_RELEASES || qp.category == CAT_HOMEBREW)) ? 45 : 30;
     std::string gql =
-        "query($q:String!, $after:String) {"
+        "query($q:String!, $after:String, $n:Int!) {"
         "  rateLimit { limit remaining resetAt }"
-        "  search(query:$q, type:REPOSITORY, first:30, after:$after) {"
+        "  search(query:$q, type:REPOSITORY, first:$n, after:$after) {"
         "    pageInfo { hasNextPage endCursor }"
         "    nodes {"
         "      ... on Repository {"
@@ -965,6 +981,7 @@ static bool fetchReposGraphQL(const FeedQueryParams& qp, std::vector<Repo>& repo
     payload["query"] = gql;
     json vars;
     vars["q"] = q;
+    vars["n"] = pageSz;
     if (!cursor.empty()) vars["after"] = cursor;
     else vars["after"] = nullptr;
     payload["variables"] = vars;
@@ -1046,6 +1063,7 @@ static bool fetchReposGraphQL(const FeedQueryParams& qp, std::vector<Repo>& repo
                 r.releaseCount = n["releases"]["totalCount"].get<int>();
 
             if (qp.category == CAT_RELEASES && !qp.globalSearch && r.releaseCount == 0) continue;
+            if (qp.category == CAT_HOMEBREW && !qp.globalSearch && isLikelyGamePort(r)) continue;
             repos.push_back(r);
         }
     }
@@ -1057,12 +1075,13 @@ static bool fetchReposGraphQL(const FeedQueryParams& qp, std::vector<Repo>& repo
 
 static bool fetchReposRest(const FeedQueryParams& qp, std::vector<Repo>& repos,
                            int page, bool forceRefresh, std::string& err,
-                           std::atomic<bool>* cancelFlag) {
+                           std::atomic<bool>* cancelFlag, int* outRawCount = nullptr) {
+    int perPage = (!qp.globalSearch && qp.category == CAT_HOMEBREW) ? 45 : 30;
     std::string q = buildEffectiveQueryFor(qp);
     std::string sortPart = qp.sort == 0 ? "&sort=updated&order=desc"
                          : (qp.sort == 1 ? "&sort=stars&order=desc" : "");
     std::string url = "https://api.github.com/search/repositories?q=" + urlEncode(q) +
-                      sortPart + "&per_page=30&page=" + std::to_string(page);
+                      sortPart + "&per_page=" + std::to_string(perPage) + "&page=" + std::to_string(page);
 
     std::string body;
     if (!httpGet(url, body, err, "Accept: application/vnd.github+json", !forceRefresh, nullptr, cancelFlag))
@@ -1072,10 +1091,15 @@ static bool fetchReposRest(const FeedQueryParams& qp, std::vector<Repo>& repos,
         err = "bad JSON";
         return false;
     }
+    int rawCnt = 0;
     for (const auto& it : j["items"]) {
+        rawCnt++;
         Repo r = parseRestRepo(it);
-        if (!r.name.empty()) repos.push_back(r);
+        if (r.name.empty()) continue;
+        if (qp.category == CAT_HOMEBREW && !qp.globalSearch && isLikelyGamePort(r)) continue;
+        repos.push_back(r);
     }
+    if (outRawCount) *outRawCount = rawCnt;
     if (qp.sort == 0) {
         std::stable_sort(repos.begin(), repos.end(), [](const Repo& a, const Repo& b) { return a.updated > b.updated; });
     }
@@ -1973,12 +1997,15 @@ static void drawPage(Page& p) {
         } else if (it.kind == K_BUTTON) {
             bool foc = ((int)i == p.focus);
             SDL_Color bg = it.primaryBtn
-                         ? (foc ? pal.green : pal.greenSoftBg)
+                         ? (foc ? pal.primaryFocusBg : pal.primaryBg)
                          : (foc ? pal.cardFocusBg : pal.cardBg);
             SDL_RenderSetClipRect(ren, &wide);
             uiFillRound(ren, X0, y, CW, BTN_H, 11, bg);
             if (foc) uiStrokeRound(ren, X0 - 2, y - 2, CW + 4, BTN_H + 4, 13, 3, pal.focusRing);
-            else uiStrokeRound(ren, X0, y, CW, BTN_H, 11, 1, it.primaryBtn ? pal.green : pal.cardBorder);
+            else uiStrokeRound(ren, X0, y, CW, BTN_H, 11, 1, it.primaryBtn ? pal.primaryBorder : pal.cardBorder);
+            if (it.primaryBtn) {
+                uiFillRound(ren, X0 + 7, y + 9, 4, BTN_H - 18, 2, pal.accent);
+            }
             SDL_RenderSetClipRect(ren, &clip);
 
             if (it.field) {
@@ -1997,24 +2024,38 @@ static void drawPage(Page& p) {
 
             int rw = 0;
             if (!it.right.empty()) {
-                SDL_Color rc = (it.primaryBtn && foc) ? pal.textPrimary : pal.accent;
-                Tex rt = getText(it.right, 19, rc, 0, 1);
-                rw = rt.w + 28;
-                drawText(it.right, 19, rc, X0 + CW - 20 - rt.w, y + (BTN_H - rt.h) / 2, 0, 1);
+                if (it.primaryBtn) {
+                    Tex rt = getText(it.right, 16, pal.accent, 0, 1);
+                    int pw = rt.w + 22;
+                    int ph = 28;
+                    int px = X0 + CW - 16 - pw;
+                    int py = y + (BTN_H - ph) / 2;
+                    uiFillRound(ren, px, py, pw, ph, ph / 2, pal.accentSoftBg);
+                    drawText(it.right, 16, pal.accent, px + 11, py + (ph - rt.h) / 2, 0, 1);
+                    rw = pw + 26;
+                } else {
+                    Tex rt = getText(it.right, 19, pal.accent, 0, 1);
+                    rw = rt.w + 28;
+                    drawText(it.right, 19, pal.accent, X0 + CW - 20 - rt.w, y + (BTN_H - rt.h) / 2, 0, 1);
+                }
             }
 
-            int lx = X0 + 18;
+            int lx = X0 + (it.primaryBtn ? 22 : 18);
             if (it.icon != ICON_NONE) {
-                SDL_Color ic = (it.primaryBtn && !foc) ? pal.green
-                             : (it.icon == ICON_HEART_FILL ? pal.pink : pal.accent);
-                if (it.primaryBtn && foc) ic = pal.textPrimary;
-                uiDrawIcon(ren, it.icon, lx + 10, y + BTN_H / 2, 20, ic);
-                lx += 30;
+                if (it.primaryBtn) {
+                    int bsz = 30;
+                    uiFillRound(ren, lx, y + (BTN_H - bsz) / 2, bsz, bsz, 8, pal.accentSoftBg);
+                    uiDrawIcon(ren, it.icon, lx + bsz / 2, y + BTN_H / 2, 18, pal.accent);
+                    lx += bsz + 12;
+                } else {
+                    SDL_Color ic = (it.icon == ICON_HEART_FILL) ? pal.pink : pal.accent;
+                    uiDrawIcon(ren, it.icon, lx + 10, y + BTN_H / 2, 20, ic);
+                    lx += 30;
+                }
             }
-            SDL_Color tc = (it.primaryBtn && !foc) ? pal.green : pal.textPrimary;
             std::string label = fitText(it.text, 21, X0 + CW - 24 - rw - lx, it.primaryBtn ? 1 : 0);
-            Tex lt = getText(label, 21, tc, 0, it.primaryBtn ? 1 : 0);
-            drawText(label, 21, tc, lx, y + (BTN_H - lt.h) / 2, 0, it.primaryBtn ? 1 : 0);
+            Tex lt = getText(label, 21, pal.textPrimary, 0, it.primaryBtn ? 1 : 0);
+            drawText(label, 21, pal.textPrimary, lx, y + (BTN_H - lt.h) / 2, 0, it.primaryBtn ? 1 : 0);
         }
     }
     SDL_RenderSetClipRect(ren, nullptr);
@@ -2083,20 +2124,30 @@ static void drawPage(Page& p) {
         titleX = 68;
     }
     std::string rawTitle = p.titleFn ? p.titleFn() : p.title;
-    std::string fittedTitle = fitText(rawTitle, 24, std::max(140, rightLimit - titleX - (mainPg ? 185 : 10)), 1);
+    std::string fittedTitle = fitText(rawTitle, 24, std::max(140, rightLimit - titleX - (mainPg ? 230 : 10)), 1);
     Tex titleT = getText(fittedTitle, 24, pal.textPrimary, 0, 1);
     drawText(fittedTitle, 24, pal.textPrimary, titleX, (HEADER_H - titleT.h) / 2, 0, 1);
 
-    // Nice sort mode pill right next to the title on the main screen (clickable!)
+    // Sleek [ZL] sort mode pill right next to the title on the main screen (clickable!)
     if (mainPg) {
         std::string sLbl = sortLabel(gSort);
+        Tex zlt = getText("ZL", 13, pal.keyText, 0, 1);
         Tex st = getText(sLbl, 15, pal.accent, 0, 1);
-        int sw = st.w + 38;
+        int kw = std::max(28, zlt.w + 10);
+        int sw = 6 + kw + 8 + 16 + 6 + st.w + 12;
         int sx = titleX + titleT.w + 16;
         if (sx + sw < rightLimit - 6) {
-            sortHeaderRect = {sx, (HEADER_H - 30) / 2, sw, 30};
-            drawBadgePill(sLbl, sortHeaderRect.x, sortHeaderRect.y, 30, pal.pillBg, pal.accent, ICON_SORT, 15);
-            uiStrokeRound(ren, sortHeaderRect.x, sortHeaderRect.y, sortHeaderRect.w, sortHeaderRect.h, 15, 1, pal.cardBorder);
+            int sy = (HEADER_H - 32) / 2;
+            sortHeaderRect = {sx, sy, sw, 32};
+            uiFillRound(ren, sx, sy, sw, 32, 16, pal.pillBg);
+            uiStrokeRound(ren, sx, sy, sw, 32, 16, 1, pal.cardBorder);
+            int px = sx + 6;
+            uiFillRound(ren, px, sy + 5, kw, 22, 6, pal.keyBg);
+            drawText("ZL", 13, pal.keyText, px + (kw - zlt.w) / 2, sy + 5 + (22 - zlt.h) / 2, 0, 1);
+            px += kw + 8;
+            uiDrawIcon(ren, ICON_SORT, px + 7, sy + 16, 15, pal.accent);
+            px += 20;
+            drawText(sLbl, 15, pal.accent, px, sy + (32 - st.h) / 2, 0, 1);
         }
     }
 
@@ -2173,9 +2224,7 @@ static void drawPage(Page& p) {
     };
 
     if (mainPg) {
-        std::string sortName = sortLabel(gSort);
         addPrompt("-", T("Настройки", "Settings"), ICON_SETTINGS, &minusHintRect);
-        addPrompt("ZL", sortName, ICON_SORT, &zlHintRect);
         int unread = countUnreadFavs();
         std::string favLbl = T("Избранное", "Favorites") + (unread > 0 ? (" (" + std::to_string(unread) + ")") : "");
         addPrompt("ZR", favLbl, unread > 0 ? ICON_HEART_FILL : ICON_HEART_LINE, &zrHintRect);
@@ -3037,10 +3086,12 @@ struct FeedAsyncJob {
             if (!ok && !cancel.load()) {
                 err.clear();
                 repos.clear();
-                if (fetchReposRest(params, repos, 1, forceRefresh, err, &cancel)) {
+                int rawCnt = 0;
+                int expectPerPage = (!params.globalSearch && params.category == CAT_HOMEBREW) ? 45 : 30;
+                if (fetchReposRest(params, repos, 1, forceRefresh, err, &cancel, &rawCnt)) {
                     ok = true;
                     usedGql = false;
-                    hasMore = (repos.size() >= 30);
+                    hasMore = (rawCnt >= expectPerPage);
                     outNextRestPage = 2;
                 }
             }
@@ -3055,11 +3106,13 @@ struct FeedAsyncJob {
                     outGqlCursor = cur;
                 }
             } else {
-                if (fetchReposRest(params, repos, inRestPage, false, err, &cancel)) {
+                int rawCnt = 0;
+                int expectPerPage = (!params.globalSearch && params.category == CAT_HOMEBREW) ? 45 : 30;
+                if (fetchReposRest(params, repos, inRestPage, false, err, &cancel, &rawCnt)) {
                     ok = true;
                     usedGql = false;
                     outNextRestPage = inRestPage + 1;
-                    hasMore = (repos.size() >= 30 && outNextRestPage <= 33);
+                    hasMore = (rawCnt >= expectPerPage && outNextRestPage <= 33);
                 }
             }
         }
@@ -4378,6 +4431,7 @@ int main(int argc, char* argv[]) {
         if (endsWithCI(a0, ".nro")) {
             if (a0.rfind("sdmc:/", 0) == 0) gSelfNroPath = a0;
             else if (a0[0] == '/') gSelfNroPath = "sdmc:" + a0;
+            else gSelfNroPath = "sdmc:/" + a0;
         }
     }
     try {

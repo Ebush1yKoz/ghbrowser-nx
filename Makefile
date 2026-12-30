@@ -10,7 +10,7 @@ SOURCES  := source
 INCLUDES := include
 APP_TITLE   := GitHub Browser NX
 APP_AUTHOR  := Max
-APP_VERSION := 0.11.2
+APP_VERSION := 0.11.3
 ICON        := icon.jpg
 
 PKGCFG := $(DEVKITPRO)/portlibs/switch/bin/aarch64-none-elf-pkg-config

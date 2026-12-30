@@ -251,9 +251,9 @@ def main():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     img_hr = draw_icon()
 
-    # Save crisp 256x256 icon.jpg (required by Nintendo Switch NRO nacp/icon)
+    # Save crisp 256x256 Baseline 4:2:0 JFIF icon.jpg (strict Nintendo Switch NRO/NSP standard)
     icon_256 = img_hr.resize((256, 256), Image.Resampling.LANCZOS).convert("RGB")
-    icon_256.save(os.path.join(root, "icon.jpg"), format="JPEG", quality=96, subsampling=0)
+    icon_256.save(os.path.join(root, "icon.jpg"), format="JPEG", quality=92, subsampling=2, progressive=False)
 
     # Save preview PNG
     icon_256.save(os.path.join(root, "tools", "icon_preview.png"), format="PNG")

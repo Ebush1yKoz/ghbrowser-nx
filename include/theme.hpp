@@ -15,6 +15,9 @@ struct Palette {
     SDL_Color cardBg;
     SDL_Color cardFocusBg;
     SDL_Color cardBorder;
+    SDL_Color primaryBg;
+    SDL_Color primaryFocusBg;
+    SDL_Color primaryBorder;
     SDL_Color focusRing;
     SDL_Color tabBarBg;
     SDL_Color tabActiveBg;
