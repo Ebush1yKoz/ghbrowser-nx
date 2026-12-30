@@ -1,51 +1,315 @@
+#include "net_auth.hpp"
+#include "qrcode.hpp"
+#include "theme.hpp"
+#include "zip_util.hpp"
+
 #include <SDL2/SDL.h>
+#include <SDL2/SDL_image.h>
 #include <SDL2/SDL_ttf.h>
-#include <map>
-#include <set>
-#include <dirent.h>
-#include <cstring>
+#include <nlohmann/json.hpp>
+#include <switch.h>
+
 #include <algorithm>
-#include <memory>
 #include <atomic>
 #include <cctype>
-#include <SDL2/SDL_image.h>
 #include <cmath>
-#include <switch.h>
-#include <curl/curl.h>
-#include <nlohmann/json.hpp>
-#include <string>
-#include <vector>
-#include <sstream>
-#include <functional>
 #include <cstdio>
+#include <cstring>
+#include <dirent.h>
+#include <functional>
+#include <map>
+#include <memory>
+#include <set>
+#include <sstream>
+#include <string>
 #include <sys/stat.h>
+#include <vector>
 
 using json = nlohmann::json;
 
-struct Repo { std::string name, desc, updated, url; int stars; };
-struct Asset { std::string name, url; long long size; };
-struct Release { std::string tag, name, date, body; std::vector<Asset> assets; };
+#define APP_VERSION_STR "0.11.0"
 
-static std::string S(const json& j, const char* k) {
+// ---------- Data Models ----------
+
+struct Repo {
+    std::string name;          // owner/repo
+    std::string desc;
+    std::string updated;       // ISO timestamp
+    std::string seenUpdated;   // For favorites: last viewed pushed_at
+    std::string url;
+    std::string lang;
+    std::string license;
+    std::string defaultBranch = "HEAD";
+    std::string latestTag;
+    std::string seenTag;       // For favorites: last viewed release tag
+    std::vector<std::string> topics;
+    int stars = 0;
+    int forks = 0;
+    int releaseCount = -1;     // -1 = unknown, >=0 = known via GraphQL/REST
+    bool archived = false;
+    bool isFork = false;
+};
+
+struct Asset {
+    std::string name;
+    std::string url;
+    long long size = 0;
+};
+
+struct Release {
+    std::string tag;
+    std::string name;
+    std::string date;
+    std::string body;
+    bool prerelease = false;
+    std::vector<Asset> assets;
+};
+
+struct InstalledInfo {
+    std::string tag;
+    std::string asset;
+    std::string path;
+    std::string date;
+};
+
+// ---------- Helpers ----------
+
+static std::string jStr(const json& j, const char* k) {
     if (j.is_object() && j.contains(k) && j[k].is_string()) return j[k].get<std::string>();
     return "";
 }
 
-static std::string cut(const std::string& s, size_t max) {
-    if (s.size() <= max) return s;
-    size_t n = max;
+static std::string lowerStr(std::string x) {
+    for (auto& c : x) c = (char)std::tolower((unsigned char)c);
+    return x;
+}
+
+static std::string trimStr(const std::string& s) {
+    size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return "";
+    size_t b = s.find_last_not_of(" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+
+static std::string cutUtf8(const std::string& s, size_t maxBytes) {
+    if (s.size() <= maxBytes) return s;
+    size_t n = maxBytes;
     while (n > 0 && (((unsigned char)s[n]) & 0xC0) == 0x80) n--;
     return s.substr(0, n) + "...";
 }
 
-static std::string day(const std::string& iso) { return iso.size() >= 10 ? iso.substr(0, 10) : iso; }
+static std::string dayPart(const std::string& iso) {
+    return iso.size() >= 10 ? iso.substr(0, 10) : iso;
+}
 
-static int gLang = 0;  // 0 = ru, 1 = en
-static std::string T(const char* ru, const char* en) { return gLang == 0 ? std::string(ru) : std::string(en); }
+static std::string minIso(const std::string& iso) {
+    if (iso.size() < 16) return iso;
+    return iso.substr(0, 16) + ":00Z";
+}
+
+static std::string repoShortOf(const std::string& fullName) {
+    size_t sl = fullName.find('/');
+    return sl == std::string::npos ? fullName : fullName.substr(sl + 1);
+}
+
+static std::string repoOwnerOf(const std::string& fullName) {
+    size_t sl = fullName.find('/');
+    return sl == std::string::npos ? "" : fullName.substr(0, sl);
+}
+
+static bool endsWithCI(const std::string& s, const char* suf) {
+    size_t n = std::strlen(suf);
+    if (s.size() < n) return false;
+    return lowerStr(s.substr(s.size() - n)) == lowerStr(suf);
+}
+
+static std::string stripExt(const std::string& fname) {
+    size_t dot = fname.find_last_of('.');
+    if (dot == std::string::npos || dot == 0) return fname;
+    return fname.substr(0, dot);
+}
+
+static std::string joinPath(const std::string& a, const std::string& b) {
+    if (a.empty()) return b;
+    if (a.back() == '/') return a + b;
+    return a + "/" + b;
+}
+
+static std::string parentPath(const std::string& path) {
+    std::string p = path;
+    while (p.size() > 6 && p.back() == '/') p.pop_back();
+    size_t i = p.find_last_of('/');
+    if (i == std::string::npos || i < 6) return "sdmc:/";
+    return p.substr(0, i);
+}
+
+static std::string fmtSize(long long b) {
+    char t[48];
+    if (b < 1024 * 1024) snprintf(t, sizeof(t), "%.1f KB", b / 1024.0);
+    else snprintf(t, sizeof(t), "%.2f MB", b / 1048576.0);
+    return t;
+}
+
+// ---------- App Globals ----------
+
+static int gLang = 0; // 0 = ru, 1 = en
+static std::string T(const char* ru, const char* en) {
+    return gLang == 0 ? std::string(ru) : std::string(en);
+}
+
+static bool gQuitRequest = false;
+static bool gHasVsync = false;
+static std::string gSelfNroPath = "sdmc:/switch/ghbrowser.nro";
+
+struct Settings {
+    std::string dir = "sdmc:/switch";
+    bool globalSearch = false;
+};
+static Settings gSet;
+static const char* SETTINGS_FILE = "sdmc:/switch/ghbrowser/settings.json";
 
 static std::vector<Repo> gFavs;
-static std::set<std::string> gFavFresh;
 static std::vector<std::string> gHistory;
+static std::map<std::string, InstalledInfo> gInstalled; // key = lowerStr(owner/repo)
+
+static std::string gQuery;
+static int gSort = 0;     // 0 = updated, 1 = stars, 2 = best match
+static int gCategory = 0; // 0..5 category tabs
+
+static const int NUM_CATEGORIES = 6;
+static std::string categoryLabel(int idx) {
+    switch (idx) {
+        case 0: return T("Все Switch", "All Switch");
+        case 1: return T("Игры / Порты", "Games / Ports");
+        case 2: return T("Оверлеи", "Overlays");
+        case 3: return "Atmosphere";
+        case 4: return T("Утилиты", "Homebrew");
+        case 5: return T("С релизами", "With Releases");
+    }
+    return "Switch";
+}
+
+static std::string categoryBaseQuery(int idx) {
+    switch (idx) {
+        case 0: return "Nintendo Switch";
+        case 1: return "Nintendo Switch port";
+        case 2: return "Nintendo Switch overlay";
+        case 3: return "Nintendo Switch atmosphere";
+        case 4: return "Nintendo Switch homebrew";
+        case 5: return "Nintendo Switch nro";
+    }
+    return "Nintendo Switch";
+}
+
+// ---------- Version Comparison ----------
+
+static std::vector<int> parseVer(const std::string& v) {
+    std::vector<int> r;
+    size_t i = 0;
+    while (i < v.size() && !(v[i] >= '0' && v[i] <= '9')) i++;
+    int cur = 0;
+    bool has = false;
+    for (; i < v.size(); i++) {
+        char c = v[i];
+        if (c >= '0' && c <= '9') { cur = cur * 10 + (c - '0'); has = true; }
+        else if (c == '.' || c == '-' || c == '_') {
+            if (has) { r.push_back(cur); cur = 0; has = false; }
+            if (c != '.') break;
+        } else break;
+    }
+    if (has) r.push_back(cur);
+    return r;
+}
+
+static bool isNewerVer(const std::string& candidate, const std::string& current) {
+    if (candidate.empty() || current.empty() || candidate == current) return false;
+    std::vector<int> x = parseVer(candidate), y = parseVer(current);
+    if (x.empty() || y.empty()) return candidate != current;
+    size_t n = std::max(x.size(), y.size());
+    for (size_t i = 0; i < n; i++) {
+        int xi = i < x.size() ? x[i] : 0;
+        int yi = i < y.size() ? y[i] : 0;
+        if (xi != yi) return xi > yi;
+    }
+    return false;
+}
+
+// ---------- Time Formatting ----------
+
+static bool timeOk = false;
+
+static long long daysFromCivil(int y, unsigned m, unsigned d) {
+    y -= m <= 2;
+    const int era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = (unsigned)(y - era * 400);
+    const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097LL + (long long)doe - 719468;
+}
+
+static int currentYear() {
+    if (timeOk) {
+        u64 ts = 0;
+        TimeCalendarTime cal;
+        TimeCalendarAdditionalInfo info;
+        if (R_SUCCEEDED(timeGetCurrentTime(TimeType_UserSystemClock, &ts)) &&
+            R_SUCCEEDED(timeToCalendarTimeWithMyRule(ts, &cal, &info)))
+            return (int)cal.year;
+    }
+    const char* d = __DATE__;
+    return std::atoi(d + 7);
+}
+
+static std::string todayIsoDate() {
+    if (timeOk) {
+        u64 ts = 0;
+        TimeCalendarTime cal;
+        TimeCalendarAdditionalInfo info;
+        if (R_SUCCEEDED(timeGetCurrentTime(TimeType_UserSystemClock, &ts)) &&
+            R_SUCCEEDED(timeToCalendarTimeWithMyRule(ts, &cal, &info))) {
+            char b[16];
+            snprintf(b, sizeof(b), "%04d-%02d-%02d", (int)cal.year, (int)cal.month, (int)cal.day);
+            return b;
+        }
+    }
+    return "";
+}
+
+static std::string fmtTime(const std::string& iso) {
+    int Y, M, D, h, mi, sec;
+    if (iso.size() < 19 || sscanf(iso.c_str(), "%d-%d-%dT%d:%d:%d", &Y, &M, &D, &h, &mi, &sec) != 6)
+        return dayPart(iso);
+    char b[48];
+    if (timeOk) {
+        u64 ts = (u64)(daysFromCivil(Y, (unsigned)M, (unsigned)D) * 86400LL + h * 3600 + mi * 60 + sec);
+        TimeCalendarTime cal;
+        TimeCalendarAdditionalInfo info;
+        if (R_SUCCEEDED(timeToCalendarTimeWithMyRule(ts, &cal, &info))) {
+            u64 nowTs = 0;
+            TimeCalendarTime nowCal{};
+            TimeCalendarAdditionalInfo nowInfo{};
+            if (R_SUCCEEDED(timeGetCurrentTime(TimeType_UserSystemClock, &nowTs)) &&
+                R_SUCCEEDED(timeToCalendarTimeWithMyRule(nowTs, &nowCal, &nowInfo))) {
+                if (cal.year == nowCal.year && cal.month == nowCal.month && cal.day == nowCal.day) {
+                    snprintf(b, sizeof(b), "%s %02d:%02d", gLang == 0 ? "Сегодня" : "Today", (int)cal.hour, (int)cal.minute);
+                    return b;
+                }
+            }
+            snprintf(b, sizeof(b), "%04d-%02d-%02d %02d:%02d", (int)cal.year, (int)cal.month, (int)cal.day, (int)cal.hour, (int)cal.minute);
+            return b;
+        }
+    }
+    snprintf(b, sizeof(b), "%04d-%02d-%02d %02d:%02d", Y, M, D, h, mi);
+    return b;
+}
+
+// ---------- Logging & Settings ----------
+
+static void logLine(const char* s) {
+    FILE* f = fopen("sdmc:/ghbrowser_log.txt", "a");
+    if (f) { fprintf(f, "%s\n", s); fclose(f); }
+}
+
 static void addHistory(const std::string& q) {
     if (q.empty()) return;
     gHistory.erase(std::remove(gHistory.begin(), gHistory.end(), q), gHistory.end());
@@ -53,47 +317,73 @@ static void addHistory(const std::string& q) {
     if (gHistory.size() > 20) gHistory.resize(20);
 }
 
-#define APP_VERSION_STR "0.10.8"
-static bool gQuitRequest = false;
-
-static bool isFavName(const std::string& n) {
-    for (auto& r : gFavs) if (r.name == n) return true;
-    return false;
+static Repo* findFav(const std::string& fullName) {
+    std::string key = lowerStr(fullName);
+    for (auto& r : gFavs) if (lowerStr(r.name) == key) return &r;
+    return nullptr;
 }
 
-struct Settings { std::string dir = "sdmc:/switch"; };
-static Settings gSet;
-static const char* SETTINGS_FILE = "sdmc:/switch/ghbrowser/settings.json";
-
-static void mkdirs(const std::string& path) {
-    size_t start = path.find(":/");
-    start = start == std::string::npos ? 0 : start + 2;
-    for (size_t i = start; i <= path.size(); i++) {
-        if (i == path.size() || path[i] == '/') {
-            std::string sub = path.substr(0, i);
-            if (!sub.empty()) mkdir(sub.c_str(), 0777);
-        }
-    }
+static bool isFavName(const std::string& fullName) {
+    return findFav(fullName) != nullptr;
 }
 
-static std::string joinPath(const std::string& a, const std::string& b) {
-    if (!a.empty() && a.back() == '/') return a + b;
-    return a + "/" + b;
+static bool isFavUnread(const Repo& f) {
+    bool updUnread = !f.updated.empty() && !f.seenUpdated.empty() &&
+                     f.updated.substr(0, 16) > f.seenUpdated.substr(0, 16);
+    bool tagUnread = !f.latestTag.empty() && f.latestTag != f.seenTag && !f.seenTag.empty();
+    return updUnread || tagUnread;
+}
+
+static int countUnreadFavs() {
+    int cnt = 0;
+    for (const auto& f : gFavs) if (isFavUnread(f)) cnt++;
+    return cnt;
+}
+
+static const InstalledInfo* findInstalled(const std::string& fullName) {
+    auto it = gInstalled.find(lowerStr(fullName));
+    return it == gInstalled.end() ? nullptr : &it->second;
 }
 
 static bool saveSettings() {
-    mkdirs("sdmc:/switch/ghbrowser");
+    ensureDirs("sdmc:/switch/ghbrowser");
     json j;
     j["language"] = gLang == 0 ? "ru" : "en";
+    j["theme"] = gThemeId == THEME_SWITCH_DARK ? "switch_dark" : "github_dark";
     j["download_dir"] = gSet.dir;
+    j["global_search"] = gSet.globalSearch;
+    j["github_token"] = gGithubToken;
+    j["github_user"] = gGithubUser;
+    if (!gOauthClientId.empty()) j["oauth_client_id"] = gOauthClientId;
     j["history"] = gHistory;
+
     json fa = json::array();
-    for (auto& r : gFavs) {
+    for (const auto& r : gFavs) {
         json o;
-        o["name"] = r.name; o["desc"] = r.desc; o["updated"] = r.updated; o["url"] = r.url; o["stars"] = r.stars;
+        o["name"] = r.name;
+        o["desc"] = r.desc;
+        o["updated"] = r.updated;
+        o["seen_updated"] = r.seenUpdated.empty() ? r.updated : r.seenUpdated;
+        o["url"] = r.url;
+        o["stars"] = r.stars;
+        o["lang"] = r.lang;
+        o["latest_tag"] = r.latestTag;
+        o["seen_tag"] = r.seenTag;
         fa.push_back(o);
     }
     j["favorites"] = fa;
+
+    json inst = json::object();
+    for (const auto& kv : gInstalled) {
+        json io;
+        io["tag"] = kv.second.tag;
+        io["asset"] = kv.second.asset;
+        io["path"] = kv.second.path;
+        io["date"] = kv.second.date;
+        inst[kv.first] = io;
+    }
+    j["installed"] = inst;
+
     FILE* f = fopen(SETTINGS_FILE, "w");
     if (!f) return false;
     std::string d = j.dump(2);
@@ -110,18 +400,41 @@ static bool loadSettings() {
     size_t n;
     while ((n = fread(buf, 1, sizeof(buf), f)) > 0) d.append(buf, n);
     fclose(f);
+
     json j = json::parse(d, nullptr, false);
     if (j.is_discarded() || !j.is_object()) return false;
-    std::string l = S(j, "language");
+
+    std::string l = jStr(j, "language");
     if (l == "ru") gLang = 0;
     else if (l == "en") gLang = 1;
-    std::string dir = S(j, "download_dir");
+
+    std::string th = jStr(j, "theme");
+    if (th == "switch_dark") gThemeId = THEME_SWITCH_DARK;
+    else if (th == "github_dark") gThemeId = THEME_GITHUB_DARK;
+
+    std::string dir = jStr(j, "download_dir");
     if (!dir.empty()) gSet.dir = dir;
+    if (j.contains("global_search") && j["global_search"].is_boolean())
+        gSet.globalSearch = j["global_search"].get<bool>();
+
+    gGithubToken = trimStr(jStr(j, "github_token"));
+    gGithubUser = trimStr(jStr(j, "github_user"));
+    gOauthClientId = trimStr(jStr(j, "oauth_client_id"));
+
     if (j.contains("favorites") && j["favorites"].is_array()) {
         gFavs.clear();
         for (auto& o : j["favorites"]) {
             Repo r;
-            r.name = S(o, "name"); r.desc = S(o, "desc"); r.updated = S(o, "updated"); r.url = S(o, "url");
+            r.name = jStr(o, "name");
+            r.desc = sanitizeUtf8(jStr(o, "desc"));
+            r.updated = jStr(o, "updated");
+            r.seenUpdated = jStr(o, "seen_updated");
+            if (r.seenUpdated.empty()) r.seenUpdated = r.updated;
+            r.url = jStr(o, "url");
+            r.lang = jStr(o, "lang");
+            r.latestTag = jStr(o, "latest_tag");
+            r.seenTag = jStr(o, "seen_tag");
+            if (r.seenTag.empty()) r.seenTag = r.latestTag;
             r.stars = (o.contains("stars") && o["stars"].is_number()) ? o["stars"].get<int>() : 0;
             if (!r.name.empty()) gFavs.push_back(r);
         }
@@ -135,32 +448,60 @@ static bool loadSettings() {
             }
         }
     }
+    if (j.contains("installed") && j["installed"].is_object()) {
+        gInstalled.clear();
+        for (auto it = j["installed"].begin(); it != j["installed"].end(); ++it) {
+            if (!it.value().is_object()) continue;
+            InstalledInfo ii;
+            ii.tag = jStr(it.value(), "tag");
+            ii.asset = jStr(it.value(), "asset");
+            ii.path = jStr(it.value(), "path");
+            ii.date = jStr(it.value(), "date");
+            if (!ii.tag.empty()) gInstalled[lowerStr(it.key())] = ii;
+        }
+    }
     return true;
 }
 
-static std::string gQuery;
-static int gSort = 0;  // 0 = updated, 1 = best match, 2 = stars
-static std::string searchUrl(int page) {
-    std::string q = "Nintendo Switch";
-    if (!gQuery.empty()) q += " " + gQuery;
-    CURL* c = curl_easy_init();
-    char* e = c ? curl_easy_escape(c, q.c_str(), 0) : nullptr;
-    std::string enc = e ? e : "nintendo%20switch";
-    if (e) curl_free(e);
-    if (c) curl_easy_cleanup(c);
-    std::string sortPart = gSort == 0 ? "&sort=updated&order=desc" : (gSort == 2 ? "&sort=stars&order=desc" : "");
-    return "https://api.github.com/search/repositories?q=" + enc + sortPart + "&per_page=50&page=" + std::to_string(page);
+static void recordInstalled(const Repo& repo, const std::string& tag, const std::string& assetName, const std::string& dstPath) {
+    if (repo.name.empty() || tag.empty()) return;
+    InstalledInfo ii;
+    ii.tag = tag;
+    ii.asset = assetName;
+    ii.path = dstPath;
+    ii.date = todayIsoDate();
+    gInstalled[lowerStr(repo.name)] = ii;
+    saveSettings();
 }
 
-static bool askText(const std::string& header, const std::string& initial, std::string& out) {
+static void markFavSeen(const std::string& repoName, const std::string& latestTag = "") {
+    Repo* f = findFav(repoName);
+    if (!f) return;
+    bool changed = false;
+    if (!f->updated.empty() && f->seenUpdated != f->updated) {
+        f->seenUpdated = f->updated;
+        changed = true;
+    }
+    if (!latestTag.empty() && f->latestTag != latestTag) {
+        f->latestTag = latestTag;
+        changed = true;
+    }
+    if (!f->latestTag.empty() && f->seenTag != f->latestTag) {
+        f->seenTag = f->latestTag;
+        changed = true;
+    }
+    if (changed) saveSettings();
+}
+
+static bool askText(const std::string& header, const std::string& initial, std::string& out, int maxLen = 100) {
     SwkbdConfig kbd;
     if (R_FAILED(swkbdCreate(&kbd, 0))) return false;
     swkbdConfigMakePresetDefault(&kbd);
     swkbdConfigSetHeaderText(&kbd, header.c_str());
     swkbdConfigSetGuideText(&kbd, header.c_str());
     swkbdConfigSetInitialText(&kbd, initial.c_str());
-    swkbdConfigSetStringLenMax(&kbd, 60);
-    char buf[256] = {0};
+    swkbdConfigSetStringLenMax(&kbd, std::min(500, std::max(16, maxLen)));
+    char buf[512] = {0};
     Result rc = swkbdShow(&kbd, buf, sizeof(buf));
     swkbdClose(&kbd);
     if (R_FAILED(rc)) return false;
@@ -168,67 +509,14 @@ static bool askText(const std::string& header, const std::string& initial, std::
     return true;
 }
 
-static bool timeOk = false;
-static long long daysFromCivil(int y, unsigned m, unsigned d) {
-    y -= m <= 2;
-    const int era = (y >= 0 ? y : y - 399) / 400;
-    const unsigned yoe = (unsigned)(y - era * 400);
-    const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
-    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    return era * 146097LL + (long long)doe - 719468;
-}
-static int currentYear() {
-    if (timeOk) {
-        u64 ts = 0;
-        TimeCalendarTime cal;
-        TimeCalendarAdditionalInfo info;
-        if (R_SUCCEEDED(timeGetCurrentTime(TimeType_UserSystemClock, &ts)) && R_SUCCEEDED(timeToCalendarTimeWithMyRule(ts, &cal, &info)))
-            return (int)cal.year;
-    }
-    const char* d = __DATE__;
-    return atoi(d + 7);
-}
-static std::string fmtTime(const std::string& iso) {
-    int Y, M, D, h, mi, sec;
-    if (iso.size() < 19 || sscanf(iso.c_str(), "%d-%d-%dT%d:%d:%d", &Y, &M, &D, &h, &mi, &sec) != 6) return day(iso);
-    char b[40];
-    if (timeOk) {
-        u64 ts = (u64)(daysFromCivil(Y, (unsigned)M, (unsigned)D) * 86400LL + h * 3600 + mi * 60 + sec);
-        TimeCalendarTime cal;
-        TimeCalendarAdditionalInfo info;
-        if (R_SUCCEEDED(timeToCalendarTimeWithMyRule(ts, &cal, &info))) {
-            snprintf(b, sizeof(b), "%04d-%02d-%02d %02d:%02d", (int)cal.year, (int)cal.month, (int)cal.day, (int)cal.hour, (int)cal.minute);
-            return b;
-        }
-    }
-    snprintf(b, sizeof(b), "%04d-%02d-%02d %02d:%02d UTC", Y, M, D, h, mi);
-    return b;
-}
+// ---------- SDL Typography & Layout Constants ----------
 
-static std::string minIso(const std::string& iso) {
-    if (iso.size() < 16) return iso;
-    return iso.substr(0, 16) + ":00Z";
-}
-
-static std::string mb(long long b) {
-    char t[32];
-    snprintf(t, sizeof(t), "%.2f MB", b / 1048576.0);
-    return t;
-}
-
-// ---------- log ----------
-static void logLine(const char* s) {
-    FILE* f = fopen("sdmc:/ghbrowser_log.txt", "a");
-    if (f) { fprintf(f, "%s\n", s); fclose(f); }
-}
-
-// ---------- SDL basics ----------
 static const int SW = 1280, SH = 720;
-static const int VIEW_TOP = 85, VIEW_BOT = 641, X0 = 40, CW = 1176, BTN_H = 46;
-static const SDL_Color WHITE = {255, 255, 255, 255};
-static const SDL_Color GRAY = {170, 170, 170, 255};
-static const SDL_Color ACCENT = {110, 200, 255, 255};
-static const SDL_Color LINK = {88, 166, 255, 255};
+static const int HEADER_H = 56;
+static const int TABBAR_H = 44;
+static const int FOOTER_H = 58;
+static const int X0 = 36, CW = 1192;
+static const int BTN_H = 50;
 
 static SDL_Window* win = nullptr;
 static SDL_Renderer* ren = nullptr;
@@ -236,18 +524,19 @@ static PadState pad;
 static PlFontData fontData;
 static std::map<int, TTF_Font*> fonts;
 
-static TTF_Font* getFont(int size, int style) {
+static TTF_Font* getFont(int size, int style = 0) {
     int key = size * 4 + style;
     auto it = fonts.find(key);
     if (it != fonts.end()) return it->second;
     TTF_Font* f = nullptr;
-    if (fontData.address) f = TTF_OpenFontRW(SDL_RWFromMem(fontData.address, (int)fontData.size), 0, size);
+    if (fontData.address)
+        f = TTF_OpenFontRW(SDL_RWFromMem(fontData.address, (int)fontData.size), 1, size);
     if (f) TTF_SetFontStyle(f, style ? TTF_STYLE_BOLD : TTF_STYLE_NORMAL);
     fonts[key] = f;
     return f;
 }
 
-struct Tex { SDL_Texture* t; int w, h; };
+struct Tex { SDL_Texture* t = nullptr; int w = 0, h = 0; };
 static std::map<std::string, Tex> texCache;
 static long long texBytes = 0;
 
@@ -259,15 +548,19 @@ static void clearTexCache() {
 
 static Tex getText(const std::string& s, int size, SDL_Color c, int wrap = 0, int style = 0) {
     if (s.empty()) return {nullptr, 0, size + 4};
-    char kb[64];
+    char kb[72];
     snprintf(kb, sizeof(kb), "%d|%d|%d|%02x%02x%02x|", size, wrap, style, c.r, c.g, c.b);
     std::string key = std::string(kb) + s;
     auto it = texCache.find(key);
     if (it != texCache.end()) return it->second;
-    if (texCache.size() > 500 || texBytes > 40LL * 1024 * 1024) clearTexCache();
+    if (texCache.size() > 650 || texBytes > 48LL * 1024 * 1024) clearTexCache();
+
     TTF_Font* f = getFont(size, style);
     SDL_Surface* sf = nullptr;
-    if (f) sf = wrap > 0 ? TTF_RenderUTF8_Blended_Wrapped(f, s.c_str(), c, wrap) : TTF_RenderUTF8_Blended(f, s.c_str(), c);
+    if (f) {
+        sf = wrap > 0 ? TTF_RenderUTF8_Blended_Wrapped(f, s.c_str(), c, wrap)
+                      : TTF_RenderUTF8_Blended(f, s.c_str(), c);
+    }
     Tex t = {nullptr, 0, size + 4};
     if (sf) {
         t.w = sf->w;
@@ -281,139 +574,20 @@ static Tex getText(const std::string& s, int size, SDL_Color c, int wrap = 0, in
 }
 
 static int drawText(const std::string& s, int size, SDL_Color c, int x, int y, int wrap = 0, int style = 0) {
+    if (s.empty()) return 0;
     Tex t = getText(s, size, c, wrap, style);
-    if (t.t) { SDL_Rect r = {x, y, t.w, t.h}; SDL_RenderCopy(ren, t.t, nullptr, &r); }
+    if (t.t) {
+        SDL_Rect r = {x, y, t.w, t.h};
+        SDL_RenderCopy(ren, t.t, nullptr, &r);
+    }
     return t.h;
 }
 
-static void drawRect(int x, int y, int w, int h, SDL_Color c) {
-    SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, c.a);
-    SDL_Rect r = {x, y, w, h};
-    SDL_RenderFillRect(ren, &r);
-}
-
-static void fillRound(int x, int y, int w, int h, int r, SDL_Color c) {
-    r = std::max(0, std::min(r, std::min(w, h) / 2));
-    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-    for (int i = 0; i < r; i++) {
-        float dy = r - i - 0.5f;
-        float dx = sqrtf((float)(r * r) - dy * dy);
-        float xl = r - dx;
-        int xi = (int)ceilf(xl);
-        float cov = xi - xl;
-        int rows[2] = {y + i, y + h - 1 - i};
-        for (int k = 0; k < 2; k++) {
-            SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, c.a);
-            SDL_Rect span = {x + xi, rows[k], w - 2 * xi, 1};
-            SDL_RenderFillRect(ren, &span);
-            if (cov > 0.02f) {
-                SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, (Uint8)(c.a * cov));
-                SDL_Rect l = {x + xi - 1, rows[k], 1, 1};
-                SDL_Rect rr = {x + w - xi, rows[k], 1, 1};
-                SDL_RenderFillRect(ren, &l);
-                SDL_RenderFillRect(ren, &rr);
-            }
-        }
-    }
-    SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, c.a);
-    SDL_Rect mid = {x, y + r, w, h - 2 * r};
-    SDL_RenderFillRect(ren, &mid);
-}
-
-static void drawHeart(int cx, int cy, int sz, SDL_Color c) {
-    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-    for (int py = -sz; py <= sz; py++) {
-        for (int px = -sz; px <= sz; px++) {
-            int cov = 0;
-            for (int sy = 0; sy < 2; sy++) for (int sx = 0; sx < 2; sx++) {
-                float x = (px + 0.25f + 0.5f * sx) / sz * 1.2f;
-                float y = 0.12f - (py + 0.25f + 0.5f * sy) / sz * 1.2f;
-                float a = x * x + y * y - 1.0f;
-                if (a * a * a - x * x * y * y * y <= 0) cov++;
-            }
-            if (cov) {
-                SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, (Uint8)(c.a * cov / 4));
-                SDL_RenderDrawPoint(ren, cx + px, cy + py);
-            }
-        }
-    }
-}
-
-static void drawStar(int cx, int cy, int r, SDL_Color c) {
-    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-    float vx[10], vy[10];
-    for (int k = 0; k < 10; k++) {
-        float ang = -1.5707963f + k * 0.6283185f;
-        float rr = (k % 2 == 0) ? (float)r : r * 0.42f;
-        vx[k] = cosf(ang) * rr;
-        vy[k] = sinf(ang) * rr;
-    }
-    for (int py = -r - 1; py <= r + 1; py++) {
-        for (int px = -r - 1; px <= r + 1; px++) {
-            int cov = 0;
-            for (int sy = 0; sy < 2; sy++) for (int sx = 0; sx < 2; sx++) {
-                float x = px + 0.25f + 0.5f * sx, y = py + 0.25f + 0.5f * sy;
-                bool in = false;
-                for (int a = 0, b = 9; a < 10; b = a++) {
-                    if (((vy[a] > y) != (vy[b] > y)) && (x < (vx[b] - vx[a]) * (y - vy[a]) / (vy[b] - vy[a]) + vx[a])) in = !in;
-                }
-                if (in) cov++;
-            }
-            if (cov) {
-                SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, (Uint8)(c.a * cov / 4));
-                SDL_RenderDrawPoint(ren, cx + px, cy + py);
-            }
-        }
-    }
-}
-
-static void drawHintIcon(int id, int cx, int cy, SDL_Color c) {
-    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-    SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, c.a);
-    auto px = [&](int x, int y) { SDL_RenderDrawPoint(ren, cx + x, cy + y); };
-    if (id == 3) {
-        for (int y = -10; y <= 10; y++) for (int x = -10; x <= 10; x++) {
-            float d = sqrtf((float)((x + 2) * (x + 2) + (y + 2) * (y + 2)));
-            if (d <= 7.0f && d >= 4.6f) px(x, y);
-        }
-        for (int k = 0; k < 8; k++) { px(3 + k, 3 + k); px(4 + k, 3 + k); px(3 + k, 4 + k); }
-    } else if (id == 4) {
-        for (int y = -12; y <= 12; y++) for (int x = -12; x <= 12; x++) {
-            float dh = sqrtf((float)((x - 5) * (x - 5) + (y + 5) * (y + 5)));
-            float u = ((x - 5) - (y + 5)) * 0.7071f, v = ((x - 5) + (y + 5)) * 0.7071f;
-            bool head = dh <= 6.4f && !(u > 1.0f && fabsf(v) < 2.4f);
-            float lt = ((x + 8) - (y - 8)) * 0.7071f, ld = ((x + 8) + (y - 8)) * 0.7071f;
-            bool handle = fabsf(ld) <= 1.9f && lt >= 0.0f && lt <= 14.0f;
-            if (head || handle) px(x, y);
-        }
-    } else if (id == 5) {
-        for (int d = -1; d <= 0; d++) {
-            for (int y = -9; y <= 7; y++) px(-8 + d, y);
-            for (int k = 0; k <= 5; k++) { px(-8 + d - k, 2 + k); px(-8 + d + k, 2 + k); }
-        }
-        int widths[3] = {16, 11, 6};
-        for (int r = 0; r < 3; r++) for (int dy = 0; dy < 3; dy++) for (int x = 0; x < widths[r]; x++) px(-2 + x, -8 + r * 7 + dy);
-    } else if (id == 6) {
-        for (int d = -1; d <= 1; d++) {
-            for (int y = -10; y <= 2; y++) px(d, y);
-            for (int k = 0; k <= 7; k++) { px(d - k, -5 + k); px(d + k, -5 + k); }
-        }
-        for (int x = -10; x <= 10; x++) for (int dy = 0; dy < 3; dy++) px(x, 7 + dy);
-    } else if (id == 7) {
-        for (int y = -11; y <= 11; y++) for (int x = -11; x <= 11; x++) {
-            float d = sqrtf((float)(x * x + y * y));
-            float th = atan2f((float)y, (float)x);
-            if (d >= 5.4f && d <= 8.0f && !(th >= -1.15f && th <= -0.1f)) px(x, y);
-        }
-        for (int row = 0; row <= 5; row++) for (int x = 4 + row / 2; x <= 11 - row / 2; x++) px(x, -1 - row);
-    }
-}
-
-static std::string fit(const std::string& s, int size, int maxW, int style = 0) {
+static std::string fitText(const std::string& s, int size, int maxW, int style = 0) {
+    if (s.empty() || maxW <= 10) return "";
     TTF_Font* f = getFont(size, style);
     if (!f) return s;
-    std::string t = s;
-    if (t.size() > 200) t = cut(t, 200);
+    std::string t = s.size() > 240 ? cutUtf8(s, 240) : s;
     int w = 0;
     TTF_SizeUTF8(f, t.c_str(), &w, nullptr);
     if (w <= maxW) return t;
@@ -425,295 +599,463 @@ static std::string fit(const std::string& s, int size, int maxW, int style = 0) 
         TTF_SizeUTF8(f, tt.c_str(), &w, nullptr);
         if (w <= maxW) return tt;
     }
-    return t;
+    return "";
 }
 
-static void drawMessage(const std::string& msg) {
-    SDL_SetRenderDrawColor(ren, 45, 45, 45, 255);
+// Draws a small pill badge and returns its total width
+static int drawBadgePill(const std::string& label, int x, int y, int h, SDL_Color bg, SDL_Color fg,
+                         IconId icon = ICON_NONE, int fontSize = 15) {
+    Tex tt = getText(label, fontSize, fg, 0, 1);
+    int iconW = (icon != ICON_NONE) ? 18 : 0;
+    int padX = 10;
+    int w = padX * 2 + iconW + tt.w;
+    uiFillRound(ren, x, y, w, h, h / 2, bg);
+    int cx = x + padX;
+    if (icon != ICON_NONE) {
+        uiDrawIcon(ren, icon, cx + 6, y + h / 2, 14, fg);
+        cx += iconW;
+    }
+    drawText(label, fontSize, fg, cx, y + (h - tt.h) / 2, 0, 1);
+    return w;
+}
+
+// Draws a Nintendo Switch controller key prompt badge (e.g. (A), [ZL], (-)) and returns width
+static int drawKeyPrompt(const std::string& key, const std::string& label, IconId icon, int x, int cy) {
+    const Palette& pal = curTheme();
+    bool roundBtn = (key.size() == 1);
+    Tex kt = getText(key, 15, pal.keyText, 0, 1);
+    int kw = roundBtn ? 26 : std::max(32, kt.w + 14);
+    int kh = 26;
+    uiFillRound(ren, x, cy - kh / 2, kw, kh, roundBtn ? 13 : 8, pal.keyBg);
+    drawText(key, 15, pal.keyText, x + (kw - kt.w) / 2, cy - kt.h / 2, 0, 1);
+    int curX = x + kw + 7;
+    if (icon != ICON_NONE) {
+        uiDrawIcon(ren, icon, curX + 8, cy, 17, pal.textSecondary);
+        curX += 20;
+    }
+    Tex lt = getText(label, 17, pal.textPrimary);
+    drawText(label, 17, pal.textPrimary, curX, cy - lt.h / 2);
+    return (curX + lt.w) - x;
+}
+
+// ---------- Full-Screen Status & Progress Screens ----------
+
+static void drawLoadingOverlay(const std::string& msg, const std::string& sub = "") {
+    const Palette& pal = curTheme();
+    SDL_SetRenderDrawColor(ren, pal.bg.r, pal.bg.g, pal.bg.b, 255);
     SDL_RenderClear(ren);
-    Tex t = getText(msg, 30, WHITE);
-    drawText(msg, 30, WHITE, (SW - t.w) / 2, (SH - t.h) / 2);
+
+    int cw = 640, ch = sub.empty() ? 130 : 164;
+    int cx = (SW - cw) / 2, cy = (SH - ch) / 2;
+    uiFillRound(ren, cx, cy, cw, ch, 16, pal.cardBg);
+    uiStrokeRound(ren, cx, cy, cw, ch, 16, 2, pal.cardBorder);
+
+    std::string m = fitText(msg, 26, cw - 48, 1);
+    Tex t = getText(m, 26, pal.textPrimary, 0, 1);
+    drawText(m, 26, pal.textPrimary, cx + (cw - t.w) / 2, cy + (sub.empty() ? (ch - t.h) / 2 : 34), 0, 1);
+    if (!sub.empty()) {
+        std::string s = fitText(sub, 18, cw - 48);
+        Tex st = getText(s, 18, pal.textSecondary);
+        drawText(s, 18, pal.textSecondary, cx + (cw - st.w) / 2, cy + 94);
+    }
     SDL_RenderPresent(ren);
 }
 
-static void drawProgress(const std::string& name, curl_off_t dn, curl_off_t dt) {
-    SDL_SetRenderDrawColor(ren, 45, 45, 45, 255);
+static void drawProgressScreen(const std::string& title, const std::string& itemName, double frac, const std::string& stats) {
+    const Palette& pal = curTheme();
+    SDL_SetRenderDrawColor(ren, pal.bg.r, pal.bg.g, pal.bg.b, 255);
     SDL_RenderClear(ren);
-    drawText(T("Скачивание", "Downloading"), 30, WHITE, 60, 200);
-    drawText(fit(name, 22, 1100), 22, ACCENT, 60, 260);
-    drawRect(60, 330, 1160, 36, {80, 80, 80, 255});
-    double frac = dt > 0 ? (double)dn / (double)dt : 0.0;
-    drawRect(60, 330, (int)(1160 * frac), 36, {60, 160, 255, 255});
-    char b[96];
-    if (dt > 0) snprintf(b, sizeof(b), "%d%%   %.2f / %.2f MB", (int)(frac * 100), dn / 1048576.0, dt / 1048576.0);
-    else snprintf(b, sizeof(b), "%.2f MB", dn / 1048576.0);
-    drawText(b, 22, WHITE, 60, 385);
-    drawText(T("B: отмена", "B: cancel"), 20, GRAY, 60, 440);
+
+    int cw = 920, ch = 280;
+    int cx = (SW - cw) / 2, cy = (SH - ch) / 2;
+    uiFillRound(ren, cx, cy, cw, ch, 18, pal.cardBg);
+    uiStrokeRound(ren, cx, cy, cw, ch, 18, 2, pal.cardBorder);
+
+    drawText(title, 28, pal.textPrimary, cx + 36, cy + 32, 0, 1);
+    drawText(fitText(itemName, 20, cw - 72), 20, pal.accent, cx + 36, cy + 78);
+
+    int bx = cx + 36, by = cy + 126, bw = cw - 72, bh = 26;
+    uiFillRound(ren, bx, by, bw, bh, 13, pal.pillBg);
+    frac = std::max(0.0, std::min(1.0, frac));
+    int fillW = (int)(bw * frac);
+    if (fillW > 0) uiFillRound(ren, bx, by, std::max(26, fillW), bh, 13, pal.accent);
+
+    drawText(stats, 20, pal.textPrimary, bx, by + 44);
+    drawKeyPrompt("B", T("Отмена", "Cancel"), ICON_NONE, bx, cy + ch - 34);
     SDL_RenderPresent(ren);
 }
 
-struct DlCtx { std::string name; };
+struct DlCtx { std::string title, name; };
 
-static int xfer(void* p, curl_off_t dt, curl_off_t dn, curl_off_t, curl_off_t) {
+static int dlProgressCb(void* p, curl_off_t dt, curl_off_t dn, curl_off_t, curl_off_t) {
     static Uint32 last = 0;
     padUpdate(&pad);
     if (padGetButtonsDown(&pad) & HidNpadButton_B) return 1;
     Uint32 now = SDL_GetTicks();
-    if (now - last < 120) return 0;
+    if (now - last < 80) return 0;
     last = now;
-    drawProgress(((DlCtx*)p)->name, dn, dt);
+    DlCtx* ctx = (DlCtx*)p;
+    double frac = dt > 0 ? (double)dn / (double)dt : 0.0;
+    char stats[96];
+    if (dt > 0) snprintf(stats, sizeof(stats), "%d%%   •   %.2f / %.2f MB", (int)(frac * 100), dn / 1048576.0, dt / 1048576.0);
+    else snprintf(stats, sizeof(stats), "%.2f MB", dn / 1048576.0);
+    drawProgressScreen(ctx->title, ctx->name, frac, stats);
     return 0;
 }
 
-// ---------- network ----------
-static size_t wcb(char* p, size_t s, size_t n, void* u) {
-    ((std::string*)u)->append(p, s * n);
-    return s * n;
-}
+// ---------- Markdown Processing ----------
 
-static void setupCurl(CURL* c) {
-    curl_easy_setopt(c, CURLOPT_USERAGENT, "switch-gh-browser/0.2");
-    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
-    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
-    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(c, CURLOPT_DNS_CACHE_TIMEOUT, -1L);
-}
-
-static bool httpGet(const std::string& url, std::string& out, std::string& err,
-                    const char* accept = "Accept: application/vnd.github+json") {
-    for (int attempt = 1; attempt <= 4; attempt++) {
-        out.clear();
-        CURL* c = curl_easy_init();
-        if (!c) { err = "curl init"; return false; }
-        curl_slist* h = curl_slist_append(nullptr, accept);
-        setupCurl(c);
-        curl_easy_setopt(c, CURLOPT_URL, url.c_str());
-        curl_easy_setopt(c, CURLOPT_HTTPHEADER, h);
-        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, wcb);
-        curl_easy_setopt(c, CURLOPT_WRITEDATA, &out);
-        CURLcode rc = curl_easy_perform(c);
-        long code = 0;
-        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
-        curl_slist_free_all(h);
-        curl_easy_cleanup(c);
-        if (rc == CURLE_OK && code == 200) return true;
-        if (rc == CURLE_OK) { err = "HTTP " + std::to_string(code); return false; }
-        err = curl_easy_strerror(rc);
-        svcSleepThread(1500000000LL);
-    }
-    return false;
-}
-
-// ---------- binary fetch + image loader ----------
-struct BinCtx { std::vector<unsigned char>* out; std::atomic<bool>* cancel; };
-
-static size_t bcb(char* p, size_t s, size_t n, void* u) {
-    BinCtx* c = (BinCtx*)u;
-    size_t t = s * n;
-    if (c->out->size() + t > 4u * 1024 * 1024) return 0;
-    c->out->insert(c->out->end(), (unsigned char*)p, (unsigned char*)p + t);
-    return t;
-}
-static int bprog(void* u, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
-    BinCtx* c = (BinCtx*)u;
-    return (c->cancel && c->cancel->load()) ? 1 : 0;
-}
-static bool fetchBinary(const std::string& url, std::vector<unsigned char>& out, std::atomic<bool>* cancel) {
-    CURL* c = curl_easy_init();
-    if (!c) return false;
-    BinCtx ctx = {&out, cancel};
-    setupCurl(c);
-    curl_easy_setopt(c, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, bcb);
-    curl_easy_setopt(c, CURLOPT_WRITEDATA, &ctx);
-    curl_easy_setopt(c, CURLOPT_TIMEOUT, 25L);
-    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
-    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, bprog);
-    curl_easy_setopt(c, CURLOPT_XFERINFODATA, &ctx);
-    CURLcode rc = curl_easy_perform(c);
-    long code = 0;
-    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
-    curl_easy_cleanup(c);
-    return rc == CURLE_OK && code == 200;
-}
-
-struct ImgSlot {
-    std::string url;
-    std::vector<unsigned char> data;
-    std::atomic<int> state{0};   // 0 wait, 1 loading, 2 data ready, 3 failed, 4 texture ready
-    SDL_Texture* tex = nullptr;
-    int w = 0, h = 0;
-};
-
-struct ImgLoader {
-    std::vector<std::unique_ptr<ImgSlot>> slots;
-    std::atomic<bool> cancel{false};
-    Thread th;
-    bool started = false;
-
-    static void entry(void* a) { ((ImgLoader*)a)->run(); }
-    void run() {
-        for (auto& s : slots) {
-            if (cancel.load()) break;
-            s->state = 1;
-            std::vector<unsigned char> d;
-            if (fetchBinary(s->url, d, &cancel) && !d.empty()) { s->data.swap(d); s->state = 2; }
-            else s->state = 3;
+static std::string decodeEntities(std::string s) {
+    static const char* from[] = {"&nbsp;", "&amp;", "&lt;", "&gt;", "&quot;", "&#39;", "&mdash;", "&ndash;"};
+    static const char* to[]   = {" ",      "&",     "<",    ">",    "\"",     "'",     "—",       "–"};
+    for (int k = 0; k < 8; k++) {
+        size_t pos = 0;
+        std::string f = from[k];
+        while ((pos = s.find(f, pos)) != std::string::npos) {
+            s.replace(pos, f.size(), to[k]);
+            pos += std::strlen(to[k]);
         }
     }
-    void start() {
-        if (slots.empty()) return;
-        if (R_SUCCEEDED(threadCreate(&th, entry, this, NULL, 0x80000, 0x2C, -2))) {
-            if (R_SUCCEEDED(threadStart(&th))) started = true;
-            else threadClose(&th);
-        }
-    }
-    ~ImgLoader() {
-        cancel = true;
-        if (started) { threadWaitForExit(&th); threadClose(&th); }
-        for (auto& s : slots) if (s->tex) SDL_DestroyTexture(s->tex);
-    }
-};
-
-static bool downloadToPath(const std::string& url, const std::string& path, std::string& err, DlCtx* ctx) {
-    FILE* f = fopen(path.c_str(), "wb");
-    if (!f) { err = T("не удалось открыть файл ", "cannot open file ") + path; return false; }
-    static char buf[256 * 1024];
-    setvbuf(f, buf, _IOFBF, sizeof(buf));
-    CURL* c = curl_easy_init();
-    setupCurl(c);
-    curl_easy_setopt(c, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(c, CURLOPT_WRITEDATA, f);
-    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
-    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, xfer);
-    curl_easy_setopt(c, CURLOPT_XFERINFODATA, ctx);
-    CURLcode rc = curl_easy_perform(c);
-    long code = 0;
-    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
-    curl_easy_cleanup(c);
-    fclose(f);
-    if (rc == CURLE_ABORTED_BY_CALLBACK) { err = T("отменено", "cancelled"); remove(path.c_str()); return false; }
-    if (rc != CURLE_OK) { err = curl_easy_strerror(rc); remove(path.c_str()); return false; }
-    if (code != 200) { err = "HTTP " + std::to_string(code); remove(path.c_str()); return false; }
-    return true;
+    return s;
 }
 
-static bool downloadFile(const std::string& url, const std::string& fname, std::string& err, DlCtx* ctx) {
-    mkdirs(gSet.dir);
-    return downloadToPath(url, joinPath(gSet.dir, fname), err, ctx);
-}
-
-// ---------- markdown -> plain text ----------
-static std::string stripInline(const std::string& line) {
+// Fixed stripInline: preserves `<tags>` and `*` inside inline backticks `...`, and only strips real HTML tags!
+static std::string stripInline(const std::string& rawLine) {
+    std::string line = sanitizeUtf8(rawLine);
     std::string r;
     size_t i = 0, n = line.size();
     while (i < n) {
-        unsigned char c = line[i];
-        if (c >= 0xF0) { i += 4; continue; }
-        if (c == '<') {
-            size_t e = line.find('>', i);
-            if (e != std::string::npos && e - i < 300) { i = e + 1; continue; }
+        char c = line[i];
+        // Inline code `...`: preserve contents verbatim!
+        if (c == '`') {
+            size_t endTick = line.find('`', i + 1);
+            if (endTick != std::string::npos) {
+                r += line.substr(i + 1, endTick - i - 1);
+                i = endTick + 1;
+                continue;
+            }
+            i++;
+            continue;
         }
+        // Only strip `<...>` if it looks like an actual HTML tag (`<a...`, `</p>`, `<!--...-->`, `<br/>`)
+        if (c == '<' && i + 1 < n) {
+            char next = line[i + 1];
+            if (std::isalpha((unsigned char)next) || next == '/' || next == '!') {
+                size_t e = line.find('>', i + 1);
+                if (e != std::string::npos && e - i < 320 && line.find('`', i + 1) > e) {
+                    i = e + 1;
+                    continue;
+                }
+            }
+        }
+        // Image syntax ![alt](url)
         if (c == '!' && i + 1 < n && line[i + 1] == '[') {
             size_t cb = line.find("](", i);
-            size_t pe = cb == std::string::npos ? cb : line.find(')', cb);
+            size_t pe = (cb == std::string::npos) ? std::string::npos : line.find(')', cb + 2);
             if (pe != std::string::npos) { i = pe + 1; continue; }
         }
+        // Link syntax [label](url) -> label
         if (c == '[') {
             size_t cb = line.find("](", i);
-            size_t pe = cb == std::string::npos ? cb : line.find(')', cb);
-            if (pe != std::string::npos) { r += line.substr(i + 1, cb - i - 1); i = pe + 1; continue; }
+            size_t pe = (cb == std::string::npos) ? std::string::npos : line.find(')', cb + 2);
+            if (pe != std::string::npos && cb - i < 200) {
+                r += stripInline(line.substr(i + 1, cb - i - 1));
+                i = pe + 1;
+                continue;
+            }
         }
-        if (c == '*' || c == '`') { i++; continue; }
-        r += (char)c;
+        if (c == '*') { i++; continue; }
+        r += c;
         i++;
     }
-    return r;
+    return trimStr(decodeEntities(r));
 }
 
-static std::string cleanMarkdown(const std::string& in) {
+static std::string cleanMarkdownPreview(const std::string& in) {
     std::istringstream ss(in);
     std::string line, out;
-    int blank = 1;
     while (std::getline(ss, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.find("[![") != std::string::npos) continue;
         if (line.rfind("```", 0) == 0) continue;
-        size_t a = line.find_first_not_of(" \t");
-        if (a == std::string::npos) { if (!blank) out += "\n"; blank = 1; continue; }
-        line = line.substr(a);
-        if (line.find_first_not_of("-=_ ") == std::string::npos) continue;
-        size_t h = 0;
-        while (h < line.size() && line[h] == '#') h++;
-        if (h > 0) line = line.substr(h);
-        a = line.find_first_not_of(" ");
-        if (a != std::string::npos) line = line.substr(a);
-        if (line.size() > 2 && (line[0] == '-' || line[0] == '*') && line[1] == ' ') line = "\xE2\x80\xA2 " + line.substr(2);
-        line = stripInline(line);
-        if (line.find_first_not_of(" \t") == std::string::npos) continue;
-        out += line + "\n";
-        blank = 0;
+        std::string t = trimStr(line);
+        if (t.empty() || t.find_first_not_of("-=_* ") == std::string::npos) continue;
+        while (!t.empty() && (t[0] == '#' || t[0] == '>')) t = trimStr(t.substr(1));
+        if (t.rfind("[!", 0) == 0) continue;
+        t = stripInline(t);
+        if (t.empty()) continue;
+        if (!out.empty()) out += " • ";
+        out += t;
+        if (out.size() > 260) break;
     }
     return out;
 }
 
-static std::vector<std::string> chunks(const std::string& text, size_t maxLen, size_t maxCount) {
-    std::vector<std::string> res;
-    std::istringstream ss(text);
-    std::string line, cur;
-    while (std::getline(ss, line)) {
-        if (!cur.empty() && cur.size() + line.size() > maxLen) { res.push_back(cur); cur.clear(); if (res.size() >= maxCount) return res; }
-        while (line.size() > maxLen) {
-            size_t n = maxLen;
-            while (n > 0 && (((unsigned char)line[n]) & 0xC0) == 0x80) n--;
-            res.push_back(line.substr(0, n));
-            line = line.substr(n);
-            if (res.size() >= maxCount) return res;
+static void extractImages(std::string& line, std::vector<std::string>& urls) {
+    std::string out;
+    size_t i = 0;
+    while (i < line.size()) {
+        // Handle linked image [![alt](img)](href) and plain ![alt](img)
+        if (line.compare(i, 3, "[![") == 0) {
+            size_t cb = line.find("](", i + 2);
+            size_t pe = cb == std::string::npos ? std::string::npos : line.find(')', cb + 2);
+            if (pe != std::string::npos) {
+                std::string u = line.substr(cb + 2, pe - cb - 2);
+                size_t sp = u.find(' ');
+                if (sp != std::string::npos) u = u.substr(0, sp);
+                urls.push_back(u);
+                size_t linkMid = line.find("](", pe + 1);
+                size_t linkEnd = (linkMid == pe + 1) ? line.find(')', linkMid + 2) : std::string::npos;
+                i = (linkEnd != std::string::npos) ? linkEnd + 1 : pe + 1;
+                continue;
+            }
         }
-        if (!cur.empty()) cur += "\n";
-        cur += line;
+        if (line.compare(i, 2, "![") == 0) {
+            size_t cb = line.find("](", i);
+            size_t pe = cb == std::string::npos ? std::string::npos : line.find(')', cb + 2);
+            if (pe != std::string::npos) {
+                std::string u = line.substr(cb + 2, pe - cb - 2);
+                size_t sp = u.find(' ');
+                if (sp != std::string::npos) u = u.substr(0, sp);
+                urls.push_back(u);
+                i = pe + 1;
+                continue;
+            }
+        }
+        // Case-insensitive <img ... src="...">
+        if (i + 4 < line.size() && line[i] == '<' &&
+            std::tolower((unsigned char)line[i + 1]) == 'i' &&
+            std::tolower((unsigned char)line[i + 2]) == 'm' &&
+            std::tolower((unsigned char)line[i + 3]) == 'g' &&
+            std::isspace((unsigned char)line[i + 4])) {
+            size_t e = line.find('>', i);
+            if (e != std::string::npos) {
+                std::string tag = line.substr(i, e - i);
+                std::string ltag = lowerStr(tag);
+                size_t s = ltag.find("src=");
+                if (s != std::string::npos && s + 5 < tag.size()) {
+                    char q = tag[s + 4];
+                    if (q == '"' || q == '\'') {
+                        size_t e2 = tag.find(q, s + 5);
+                        if (e2 != std::string::npos) urls.push_back(tag.substr(s + 5, e2 - s - 5));
+                    } else {
+                        size_t e2 = tag.find_first_of(" \t/>", s + 4);
+                        urls.push_back(tag.substr(s + 4, e2 == std::string::npos ? std::string::npos : e2 - (s + 4)));
+                    }
+                }
+                i = e + 1;
+                continue;
+            }
+        }
+        out += line[i++];
     }
-    if (!cur.empty() && res.size() < maxCount) res.push_back(cur);
-    return res;
+    line = out;
 }
 
-// ---------- GitHub data ----------
-static bool loadRepos(std::vector<Repo>& repos, std::string& err, int page = 1) {
-    std::string body;
-    if (!httpGet(searchUrl(page), body, err)) return false;
-    json j = json::parse(body, nullptr, false);
-    if (j.is_discarded() || !j.contains("items") || !j["items"].is_array()) { err = "bad JSON"; return false; }
-    for (auto& it : j["items"]) {
-        Repo r;
-        r.name = S(it, "full_name");
-        r.desc = S(it, "description");
-        r.updated = S(it, "pushed_at");
-        r.url = S(it, "html_url");
-        r.stars = (it.contains("stargazers_count") && it["stargazers_count"].is_number()) ? it["stargazers_count"].get<int>() : 0;
-        repos.push_back(r);
+// ---------- GitHub Search (GraphQL Turbo + REST Fallback) & Releases ----------
+
+static std::string buildEffectiveQuery() {
+    if (gSet.globalSearch && !gQuery.empty()) return gQuery;
+    std::string base = categoryBaseQuery(gCategory);
+    if (!gQuery.empty()) base += " " + gQuery;
+    return base;
+}
+
+static Repo parseRestRepo(const json& it) {
+    Repo r;
+    r.name = jStr(it, "full_name");
+    r.desc = sanitizeUtf8(jStr(it, "description"));
+    r.updated = jStr(it, "pushed_at");
+    if (r.updated.empty()) r.updated = jStr(it, "updated_at");
+    r.url = jStr(it, "html_url");
+    r.lang = jStr(it, "language");
+    r.defaultBranch = jStr(it, "default_branch");
+    if (r.defaultBranch.empty()) r.defaultBranch = "HEAD";
+    if (it.contains("license") && it["license"].is_object()) {
+        std::string spdx = jStr(it["license"], "spdx_id");
+        if (!spdx.empty() && spdx != "NOASSERTION") r.license = spdx;
     }
-    if (gSort == 0) std::stable_sort(repos.begin(), repos.end(), [](const Repo& a, const Repo& b) { return a.updated > b.updated; });
+    if (it.contains("topics") && it["topics"].is_array()) {
+        for (const auto& tp : it["topics"]) {
+            if (tp.is_string() && r.topics.size() < 6) r.topics.push_back(tp.get<std::string>());
+        }
+    }
+    r.stars = (it.contains("stargazers_count") && it["stargazers_count"].is_number()) ? it["stargazers_count"].get<int>() : 0;
+    r.forks = (it.contains("forks_count") && it["forks_count"].is_number()) ? it["forks_count"].get<int>() : 0;
+    r.archived = (it.contains("archived") && it["archived"].is_boolean()) ? it["archived"].get<bool>() : false;
+    r.isFork = (it.contains("fork") && it["fork"].is_boolean()) ? it["fork"].get<bool>() : false;
+    return r;
+}
+
+static std::map<std::string, std::pair<std::string, Uint32>> gGqlCache;
+
+static bool loadReposGraphQL(std::vector<Repo>& repos, std::string& cursor, bool& hasMore, bool forceRefresh, std::string& err) {
+    if (gGithubToken.empty()) return false;
+    if (forceRefresh) gGqlCache.clear();
+
+    std::string q = buildEffectiveQuery();
+    if (gCategory == 5 && !gSet.globalSearch) {
+        // On "With Releases" tab with GraphQL, search broader Switch repos and filter to actual releases > 0!
+        q = "Nintendo Switch";
+        if (!gQuery.empty()) q += " " + gQuery;
+    }
+    if (gSort == 0) q += " sort:updated-desc";
+    else if (gSort == 1) q += " sort:stars-desc";
+
+    std::string gql =
+        "query($q:String!, $after:String) {"
+        "  rateLimit { limit remaining resetAt }"
+        "  search(query:$q, type:REPOSITORY, first:50, after:$after) {"
+        "    pageInfo { hasNextPage endCursor }"
+        "    nodes {"
+        "      ... on Repository {"
+        "        nameWithOwner description pushedAt updatedAt url isArchived isFork"
+        "        stargazerCount forkCount"
+        "        defaultBranchRef { name }"
+        "        primaryLanguage { name }"
+        "        licenseInfo { spdxId }"
+        "        repositoryTopics(first:6) { nodes { topic { name } } }"
+        "        latestRelease { tagName }"
+        "        releases { totalCount }"
+        "      }"
+        "    }"
+        "  }"
+        "}";
+
+    json payload;
+    payload["query"] = gql;
+    json vars;
+    vars["q"] = q;
+    if (!cursor.empty()) vars["after"] = cursor;
+    else vars["after"] = nullptr;
+    payload["variables"] = vars;
+
+    // Session cache key for GraphQL query
+    std::string cacheKey = payload.dump();
+    std::string resp;
+
+    if (!forceRefresh) {
+        auto it = gGqlCache.find(cacheKey);
+        if (it != gGqlCache.end() && (SDL_GetTicks() - it->second.second) < 5 * 60 * 1000) {
+            resp = it->second.first;
+        }
+    }
+    if (resp.empty()) {
+        if (!httpPostJson("https://api.github.com/graphql", cacheKey, resp, err, "", &pad)) return false;
+        if (gGqlCache.size() > 32) gGqlCache.clear();
+        gGqlCache[cacheKey] = {resp, SDL_GetTicks()};
+    }
+
+    json j = json::parse(resp, nullptr, false);
+    if (j.is_discarded() || !j.is_object() || !j.contains("data") || !j["data"].is_object() ||
+        !j["data"].contains("search") || !j["data"]["search"].is_object()) {
+        return false;
+    }
+
+    if (j["data"].contains("rateLimit") && j["data"]["rateLimit"].is_object()) {
+        const auto& rl = j["data"]["rateLimit"];
+        if (rl.contains("limit") && rl["limit"].is_number()) gRateLimit = rl["limit"].get<int>();
+        if (rl.contains("remaining") && rl["remaining"].is_number()) gRateRemaining = rl["remaining"].get<int>();
+    }
+
+    const auto& sr = j["data"]["search"];
+    hasMore = false;
+    if (sr.contains("pageInfo") && sr["pageInfo"].is_object()) {
+        const auto& pi = sr["pageInfo"];
+        hasMore = (pi.contains("hasNextPage") && pi["hasNextPage"].is_boolean()) ? pi["hasNextPage"].get<bool>() : false;
+        cursor = jStr(pi, "endCursor");
+    }
+
+    if (sr.contains("nodes") && sr["nodes"].is_array()) {
+        for (const auto& n : sr["nodes"]) {
+            if (!n.is_object()) continue;
+            Repo r;
+            r.name = jStr(n, "nameWithOwner");
+            if (r.name.empty()) continue;
+            r.desc = sanitizeUtf8(jStr(n, "description"));
+            r.updated = jStr(n, "pushedAt");
+            if (r.updated.empty()) r.updated = jStr(n, "updatedAt");
+            r.url = jStr(n, "url");
+            r.stars = (n.contains("stargazerCount") && n["stargazerCount"].is_number()) ? n["stargazerCount"].get<int>() : 0;
+            r.forks = (n.contains("forkCount") && n["forkCount"].is_number()) ? n["forkCount"].get<int>() : 0;
+            r.archived = (n.contains("isArchived") && n["isArchived"].is_boolean()) ? n["isArchived"].get<bool>() : false;
+            r.isFork = (n.contains("isFork") && n["isFork"].is_boolean()) ? n["isFork"].get<bool>() : false;
+            if (n.contains("defaultBranchRef") && n["defaultBranchRef"].is_object())
+                r.defaultBranch = jStr(n["defaultBranchRef"], "name");
+            if (r.defaultBranch.empty()) r.defaultBranch = "HEAD";
+            if (n.contains("primaryLanguage") && n["primaryLanguage"].is_object())
+                r.lang = jStr(n["primaryLanguage"], "name");
+            if (n.contains("licenseInfo") && n["licenseInfo"].is_object()) {
+                std::string spdx = jStr(n["licenseInfo"], "spdxId");
+                if (!spdx.empty() && spdx != "NOASSERTION") r.license = spdx;
+            }
+            if (n.contains("repositoryTopics") && n["repositoryTopics"].is_object() &&
+                n["repositoryTopics"].contains("nodes") && n["repositoryTopics"]["nodes"].is_array()) {
+                for (const auto& tn : n["repositoryTopics"]["nodes"]) {
+                    if (tn.is_object() && tn.contains("topic") && tn["topic"].is_object()) {
+                        std::string tname = jStr(tn["topic"], "name");
+                        if (!tname.empty() && r.topics.size() < 6) r.topics.push_back(tname);
+                    }
+                }
+            }
+            if (n.contains("latestRelease") && n["latestRelease"].is_object())
+                r.latestTag = jStr(n["latestRelease"], "tagName");
+            if (n.contains("releases") && n["releases"].is_object() &&
+                n["releases"].contains("totalCount") && n["releases"]["totalCount"].is_number())
+                r.releaseCount = n["releases"]["totalCount"].get<int>();
+
+            if (gCategory == 5 && !gSet.globalSearch && r.releaseCount == 0) continue;
+            repos.push_back(r);
+        }
+    }
+    if (gSort == 0) {
+        std::stable_sort(repos.begin(), repos.end(), [](const Repo& a, const Repo& b) { return a.updated > b.updated; });
+    }
     return true;
 }
 
-static bool loadReleases(const std::string& full, std::vector<Release>& rels, std::string& err) {
+static bool loadReposRest(std::vector<Repo>& repos, int page, bool forceRefresh, std::string& err) {
+    std::string q = buildEffectiveQuery();
+    std::string sortPart = gSort == 0 ? "&sort=updated&order=desc"
+                         : (gSort == 1 ? "&sort=stars&order=desc" : "");
+    std::string url = "https://api.github.com/search/repositories?q=" + urlEncode(q) +
+                      sortPart + "&per_page=50&page=" + std::to_string(page);
+
     std::string body;
-    if (!httpGet("https://api.github.com/repos/" + full + "/releases?per_page=30", body, err)) return false;
+    if (!httpGet(url, body, err, "Accept: application/vnd.github+json", !forceRefresh, &pad)) return false;
+    json j = json::parse(body, nullptr, false);
+    if (j.is_discarded() || !j.contains("items") || !j["items"].is_array()) {
+        err = "bad JSON";
+        return false;
+    }
+    for (const auto& it : j["items"]) {
+        Repo r = parseRestRepo(it);
+        if (!r.name.empty()) repos.push_back(r);
+    }
+    if (gSort == 0) {
+        std::stable_sort(repos.begin(), repos.end(), [](const Repo& a, const Repo& b) { return a.updated > b.updated; });
+    }
+    return true;
+}
+
+static bool loadReleases(const std::string& full, std::vector<Release>& rels, std::string& err, bool useCache = true) {
+    std::string body;
+    if (!httpGet("https://api.github.com/repos/" + full + "/releases?per_page=30", body, err,
+                 "Accept: application/vnd.github+json", useCache, &pad)) return false;
     json j = json::parse(body, nullptr, false);
     if (j.is_discarded() || !j.is_array()) { err = "bad JSON"; return false; }
-    for (auto& it : j) {
+    for (const auto& it : j) {
         Release r;
-        r.tag = S(it, "tag_name");
-        r.name = S(it, "name");
-        r.date = S(it, "published_at");
-        r.body = S(it, "body");
+        r.tag = jStr(it, "tag_name");
+        r.name = sanitizeUtf8(jStr(it, "name"));
+        r.date = jStr(it, "published_at");
+        r.body = jStr(it, "body");
+        r.prerelease = (it.contains("prerelease") && it["prerelease"].is_boolean()) ? it["prerelease"].get<bool>() : false;
         if (it.contains("assets") && it["assets"].is_array()) {
-            for (auto& a : it["assets"]) {
+            for (const auto& a : it["assets"]) {
                 Asset as;
-                as.name = S(a, "name");
-                as.url = S(a, "browser_download_url");
+                as.name = jStr(a, "name");
+                as.url = jStr(a, "browser_download_url");
                 as.size = (a.contains("size") && a["size"].is_number()) ? a["size"].get<long long>() : 0;
                 if (!as.url.empty()) r.assets.push_back(as);
             }
@@ -723,143 +1065,223 @@ static bool loadReleases(const std::string& full, std::vector<Release>& rels, st
     return true;
 }
 
-// ---------- pages ----------
-enum Kind { K_TEXT, K_BUTTON, K_RULE, K_IMAGE };
+// ---------- Page & UI Item System ----------
+
+enum Kind {
+    K_TEXT = 0,
+    K_BUTTON,
+    K_REPO_CARD,
+    K_REPO_HEADER,
+    K_RULE,
+    K_IMAGE
+};
+
 struct Item {
     Kind kind = K_TEXT;
     std::string text, right;
     int size = 20;
     SDL_Color col = {255, 255, 255, 255};
+    SDL_Color quoteCol = {0, 0, 0, 0};
     int gap = 10;
     int indent = 0;
     bool bold = false, code = false, bar = false, underline = false, field = false;
+    bool primaryBtn = false;
+    IconId icon = ICON_NONE;
     ImgSlot* img = nullptr;
+    Repo cardRepo;
+    bool favFresh = false;
     std::function<void()> action;
     std::function<void()> yAction;
-    std::string favName;
-    bool mark = false;
-    int stars = -1;
     int y = 0, h = 0;
 };
+
 struct Page {
     std::string title;
     std::vector<Item> items;
     int scroll = 0, focus = -1, contentH = 0;
+    bool showTabs = false;
     std::function<void()> yAction;
     std::shared_ptr<ImgLoader> loader;
     std::function<bool(struct Page&)> loadMore;
     std::function<std::string()> titleFn;
     std::string bottomNote;
-    int favMode = 0;
+    int favMode = 0; // 1 = repo page, 2 = favorites list
     bool hasRepo = false;
     Repo repo;
 };
 
 static std::vector<Page*> stackPages;
+static std::function<void()> deferred;
 static std::string toastText;
 static Uint32 toastUntil = 0;
-static SDL_Rect yPill = {0, 0, 0, 0};
-static SDL_Rect xHint = {0, 0, 0, 0};
-static SDL_Rect minusHint = {0, 0, 0, 0};
-static SDL_Rect zrHint = {0, 0, 0, 0};
-static SDL_Rect zlHint = {0, 0, 0, 0};
-static long long imgBytes = 0;
-static void toast(const std::string& s) { toastText = cut(s, 220); toastUntil = SDL_GetTicks() + 4000; }
+
+// Interactive touch hitboxes in header, tab bar, and footer
+static std::vector<SDL_Rect> tabRects;
+static SDL_Rect exitBtnRect = {0, 0, 0, 0};
+static SDL_Rect authChipRect = {0, 0, 0, 0};
+static SDL_Rect yPillRect = {0, 0, 0, 0};
+static SDL_Rect xHintRect = {0, 0, 0, 0};
+static SDL_Rect bHintRect = {0, 0, 0, 0};
+static SDL_Rect minusHintRect = {0, 0, 0, 0};
+static SDL_Rect zrHintRect = {0, 0, 0, 0};
+static SDL_Rect zlHintRect = {0, 0, 0, 0};
+
+static void toast(const std::string& s, Uint32 ms = 3800) {
+    toastText = cutUtf8(sanitizeUtf8(s), 240);
+    toastUntil = SDL_GetTicks() + ms;
+}
+
+static int viewTop(const Page& p) {
+    return p.showTabs ? (HEADER_H + TABBAR_H + 8) : (HEADER_H + 10);
+}
+
+static int viewBot() {
+    return SH - FOOTER_H - 6;
+}
+
+static bool isFocusable(const Item& it) {
+    return it.kind == K_BUTTON || it.kind == K_REPO_CARD;
+}
 
 static Item& pushItem(Page& p, Kind k) {
     p.items.emplace_back();
     p.items.back().kind = k;
+    p.items.back().col = curTheme().textPrimary;
     return p.items.back();
 }
-static void addText(Page& p, const std::string& s, int size = 20, SDL_Color c = WHITE, int gap = 10) {
+
+static void addText(Page& p, const std::string& s, int size = 20, SDL_Color c = {0, 0, 0, 0}, int gap = 10, bool bold = false) {
     Item& it = pushItem(p, K_TEXT);
-    it.text = s; it.size = size; it.col = c; it.gap = gap;
+    it.text = sanitizeUtf8(s);
+    it.size = size;
+    it.col = (c.a == 0) ? curTheme().textPrimary : c;
+    it.gap = gap;
+    it.bold = bold;
 }
-static Item& addButton(Page& p, const std::string& text, const std::string& right, std::function<void()> act) {
+
+static Item& addButton(Page& p, const std::string& text, const std::string& right, std::function<void()> act, IconId ic = ICON_NONE) {
     Item& it = pushItem(p, K_BUTTON);
-    it.text = text; it.right = right; it.gap = 8; it.action = act;
+    it.text = sanitizeUtf8(text);
+    it.right = sanitizeUtf8(right);
+    it.icon = ic;
+    it.gap = 10;
+    it.action = act;
     return it;
 }
 
 static void clampScroll(Page& p) {
-    int mx = std::max(0, p.contentH - (VIEW_BOT - VIEW_TOP));
+    int vh = viewBot() - viewTop(p);
+    int mx = std::max(0, p.contentH - vh);
     p.scroll = std::max(0, std::min(p.scroll, mx));
 }
 
 static void computeLayout(Page& p) {
-    int y = 0;
+    const Palette& pal = curTheme();
+    int y = 4;
     for (auto& it : p.items) {
         it.y = y;
         if (it.kind == K_TEXT) {
-            int wrapW = CW - it.indent - (it.code ? 24 : 0) - (it.bar ? 18 : 0);
+            int wrapW = CW - it.indent - (it.code ? 28 : 0) - (it.bar ? 22 : 0);
             Tex t = getText(it.text, it.size, it.col, wrapW, it.bold ? 1 : 0);
-            it.h = t.h + it.gap + (it.code ? 16 : 0) + (it.underline ? 12 : 0);
+            it.h = t.h + it.gap + (it.code ? 18 : 0) + (it.underline ? 14 : 0);
         } else if (it.kind == K_BUTTON) {
             it.h = BTN_H + it.gap;
+        } else if (it.kind == K_REPO_CARD) {
+            std::string d = cutUtf8(it.cardRepo.desc, 190);
+            int cardH = 50;
+            if (!d.empty()) {
+                Tex dt = getText(d, 18, pal.textSecondary, CW - 36);
+                cardH += std::min(dt.h, 54) + 12;
+            }
+            it.h = cardH + it.gap;
+        } else if (it.kind == K_REPO_HEADER) {
+            int hh = 56; // Title + stats row
+            if (!it.cardRepo.desc.empty()) {
+                Tex dt = getText(it.cardRepo.desc, 20, pal.textPrimary, CW - 44);
+                hh += dt.h + 14;
+            }
+            if (!it.cardRepo.topics.empty()) hh += 34;
+            if (findInstalled(it.cardRepo.name) != nullptr) hh += 32;
+            it.h = hh + 18 + it.gap;
         } else if (it.kind == K_RULE) {
-            it.h = 26;
-        } else {
+            it.h = 22;
+        } else if (it.kind == K_IMAGE) {
             int st = it.img->state.load();
-            it.h = st == 4 ? it.img->h + 14 : (st == 3 ? 0 : 30);
+            it.h = (st == 4) ? (it.img->h + 16) : (st == 3 ? 0 : 32);
         }
         y += it.h;
     }
-    p.contentH = y + 10;
+    p.contentH = y + 12;
     clampScroll(p);
 }
 
 static void layoutPage(Page& p) {
     computeLayout(p);
     p.focus = -1;
-    for (size_t i = 0; i < p.items.size(); i++) if (p.items[i].kind == K_BUTTON) { p.focus = (int)i; break; }
+    for (size_t i = 0; i < p.items.size(); i++) {
+        if (isFocusable(p.items[i])) { p.focus = (int)i; break; }
+    }
     p.scroll = 0;
 }
 
-static void pushPage(Page* p) { layoutPage(*p); stackPages.push_back(p); }
+static void pushPage(Page* p) {
+    layoutPage(*p);
+    stackPages.push_back(p);
+}
+
+static void replaceTop(Page* np) {
+    delete stackPages.back();
+    stackPages.back() = np;
+}
 
 static void ensureVisible(Page& p) {
-    if (p.focus < 0) return;
+    if (p.focus < 0 || p.focus >= (int)p.items.size()) return;
     Item& it = p.items[p.focus];
-    int vh = VIEW_BOT - VIEW_TOP;
+    int vh = viewBot() - viewTop(p);
+    int itemH = it.h - it.gap;
     bool firstBtn = true;
-    for (int i = 0; i < p.focus; i++) if (p.items[i].kind == K_BUTTON) firstBtn = false;
-    if (firstBtn) p.scroll = 0;
-    else {
-        int ext = it.y + BTN_H;
-        if (p.focus + 1 < (int)p.items.size()) {
-            Item& nx = p.items[p.focus + 1];
-            if (nx.kind == K_TEXT && nx.h > 0 && nx.h <= 120) ext = nx.y + nx.h - nx.gap;
-        }
-        if (it.y < p.scroll + 10) p.scroll = it.y - 10;
-        else if (ext > p.scroll + vh - 10) p.scroll = ext - vh + 10;
+    for (int i = 0; i < p.focus; i++) if (isFocusable(p.items[i])) { firstBtn = false; break; }
+    if (firstBtn && it.y < vh / 2) {
+        p.scroll = 0;
+    } else {
+        if (it.y < p.scroll + 8) p.scroll = it.y - 8;
+        else if (it.y + itemH > p.scroll + vh - 8) p.scroll = it.y + itemH - vh + 8;
     }
     clampScroll(p);
 }
 
 static void moveFocus(Page& p, int dir) {
     bool any = false;
-    for (auto& it : p.items) if (it.kind == K_BUTTON) any = true;
-    if (!any) { p.scroll += dir * 90; clampScroll(p); return; }
+    for (const auto& it : p.items) if (isFocusable(it)) { any = true; break; }
+    if (!any) {
+        p.scroll += dir * 95;
+        clampScroll(p);
+        return;
+    }
     int i = p.focus + dir;
-    while (i >= 0 && i < (int)p.items.size() && p.items[i].kind != K_BUTTON) i += dir;
-    if (i >= 0 && i < (int)p.items.size()) { p.focus = i; ensureVisible(p); return; }
+    while (i >= 0 && i < (int)p.items.size() && !isFocusable(p.items[i])) i += dir;
+    if (i >= 0 && i < (int)p.items.size()) {
+        p.focus = i;
+        ensureVisible(p);
+        return;
+    }
     if (dir > 0 && p.loadMore) {
         int old = p.focus;
         if (p.loadMore(p)) {
             int j = old + 1;
-            while (j < (int)p.items.size() && p.items[j].kind != K_BUTTON) j++;
+            while (j < (int)p.items.size() && !isFocusable(p.items[j])) j++;
             if (j < (int)p.items.size()) { p.focus = j; ensureVisible(p); return; }
         }
     }
-    p.scroll += dir * 90;
+    p.scroll += dir * 95;
     clampScroll(p);
 }
 
 static void pageMove(Page& p, int dir) {
-    int vh = VIEW_BOT - VIEW_TOP;
-    int step = vh - 50;
+    int vh = viewBot() - viewTop(p);
+    int step = vh - 56;
     bool any = false;
-    for (auto& it : p.items) if (it.kind == K_BUTTON) any = true;
+    for (const auto& it : p.items) if (isFocusable(it)) { any = true; break; }
     int mx = std::max(0, p.contentH - vh);
     if (!any) {
         if (dir > 0 && p.scroll >= mx && p.loadMore) p.loadMore(p);
@@ -870,9 +1292,10 @@ static void pageMove(Page& p, int dir) {
     auto visibleRange = [&](int& first, int& last) {
         first = -1; last = -1;
         for (int i = 0; i < (int)p.items.size(); i++) {
-            if (p.items[i].kind != K_BUTTON) continue;
+            if (!isFocusable(p.items[i])) continue;
             int top = p.items[i].y - p.scroll;
-            if (top >= -2 && top + BTN_H <= vh + 2) { if (first < 0) first = i; last = i; }
+            int ih = p.items[i].h - p.items[i].gap;
+            if (top >= -4 && top + ih <= vh + 4) { if (first < 0) first = i; last = i; }
         }
     };
     int first, last;
@@ -894,31 +1317,44 @@ static void pageMove(Page& p, int dir) {
 }
 
 static std::function<void()> currentYAction(Page& p) {
-    if (p.focus >= 0 && p.items[p.focus].yAction) return p.items[p.focus].yAction;
+    if (p.focus >= 0 && p.focus < (int)p.items.size() && p.items[p.focus].yAction)
+        return p.items[p.focus].yAction;
     return p.yAction;
 }
 
+// Decodes downloaded image bytes into SDL_Texture and preserves scroll position without jumping!
 static void pollImages(Page& p) {
     if (!p.loader) return;
     for (auto& it : p.items) {
-        if (it.kind != K_IMAGE) continue;
+        if (it.kind != K_IMAGE || !it.img) continue;
         ImgSlot* s = it.img;
         if (s->state.load() != 2) continue;
+
+        int oldH = it.h;
+        int itemY = it.y;
+
         SDL_Surface* sf = nullptr;
-        if (imgBytes < 40LL * 1024 * 1024) {
+        if (gImgBytes.load() < 48LL * 1024 * 1024 && !s->data.empty()) {
             SDL_RWops* rw = SDL_RWFromConstMem(s->data.data(), (int)s->data.size());
             sf = IMG_Load_RW(rw, 1);
         }
         s->data.clear();
         s->data.shrink_to_fit();
-        if (!sf || (long long)sf->w * sf->h > 12000000) {
+
+        if (!sf || (long long)sf->w * sf->h > 14000000) {
             if (sf) SDL_FreeSurface(sf);
-            s->state = 3;
+            s->state.store(3);
             computeLayout(p);
+            if (itemY < p.scroll && p.scroll > 0) {
+                p.scroll = std::max(0, p.scroll + (it.h - oldH));
+                clampScroll(p);
+            }
             return;
         }
-        double sc = std::min(1.0, std::min((double)CW / sf->w, 1400.0 / sf->h));
-        int nw = std::max(1, (int)(sf->w * sc)), nh = std::max(1, (int)(sf->h * sc));
+
+        double sc = std::min(1.0, std::min((double)(CW - 24) / sf->w, 1300.0 / sf->h));
+        int nw = std::max(1, (int)(sf->w * sc));
+        int nh = std::max(1, (int)(sf->h * sc));
         SDL_Surface* use = sf;
         if (nw != sf->w || nh != sf->h) {
             SDL_Surface* dst = SDL_CreateRGBSurfaceWithFormat(0, nw, nh, 32, SDL_PIXELFORMAT_RGBA32);
@@ -931,312 +1367,50 @@ static void pollImages(Page& p) {
         s->tex = SDL_CreateTextureFromSurface(ren, use);
         s->w = use->w;
         s->h = use->h;
-        imgBytes += (long long)use->w * use->h * 4;
+        if (s->tex) {
+            s->texMem = (long long)use->w * use->h * 4;
+            gImgBytes.fetch_add(s->texMem);
+        }
         if (use != sf) SDL_FreeSurface(use);
         SDL_FreeSurface(sf);
-        s->state = s->tex ? 4 : 3;
+
+        s->state.store(s->tex ? 4 : 3);
         computeLayout(p);
-        return;
-    }
-}
-
-static void drawPage(Page& p) {
-    SDL_SetRenderDrawColor(ren, 45, 45, 45, 255);
-    SDL_RenderClear(ren);
-
-    SDL_Rect clip = {0, VIEW_TOP, SW, VIEW_BOT - VIEW_TOP};
-    SDL_Rect wide = {0, VIEW_TOP - 8, SW, VIEW_BOT - VIEW_TOP + 16};
-    SDL_RenderSetClipRect(ren, &clip);
-    for (size_t i = 0; i < p.items.size(); i++) {
-        Item& it = p.items[i];
-        int y = VIEW_TOP + it.y - p.scroll;
-        if (it.h == 0 || y + it.h < VIEW_TOP || y > VIEW_BOT) continue;
-        if (it.kind == K_TEXT && i > 0 && p.items[i - 1].kind == K_BUTTON && y + it.h - it.gap > VIEW_BOT) continue;
-        if (it.kind == K_TEXT) {
-            int wrapW = CW - it.indent - (it.code ? 24 : 0) - (it.bar ? 18 : 0);
-            int style = it.bold ? 1 : 0;
-            Tex t = getText(it.text, it.size, it.col, wrapW, style);
-            int tx = X0 + it.indent;
-            if (it.code) {
-                fillRound(tx, y, CW - it.indent, t.h + 16, 8, {26, 26, 26, 255});
-                drawText(it.text, it.size, it.col, tx + 12, y + 8, wrapW, style);
-            } else if (it.bar) {
-                drawRect(tx, y, 4, t.h, {110, 110, 110, 255});
-                drawText(it.text, it.size, it.col, tx + 18, y, wrapW, style);
-            } else {
-                drawText(it.text, it.size, it.col, tx, y, wrapW, style);
-            }
-            if (it.underline) drawRect(X0, y + t.h + 4, CW, 2, {90, 90, 90, 255});
-        } else if (it.kind == K_RULE) {
-            drawRect(X0, y + 11, CW, 2, {90, 90, 90, 255});
-        } else if (it.kind == K_IMAGE) {
-            ImgSlot* s = it.img;
-            if (s->state.load() == 4 && s->tex) {
-                SDL_Rect r = {X0 + (CW - s->w) / 2, y + 6, s->w, s->h};
-                SDL_RenderCopy(ren, s->tex, nullptr, &r);
-            } else {
-                drawText(T("загрузка изображения...", "loading image..."), 16, GRAY, X0, y + 4);
-            }
-        } else {
-            bool foc = (int)i == p.focus;
-            if (foc) {
-                SDL_RenderSetClipRect(ren, &wide);
-                fillRound(X0 - 4, y - 4, CW + 8, BTN_H + 8, 16, {60, 160, 255, 255});
-                SDL_RenderSetClipRect(ren, &clip);
-            }
-            fillRound(X0, y, CW, BTN_H, 12, foc ? SDL_Color{90, 90, 90, 255} : SDL_Color{70, 70, 70, 255});
-            if (it.field) {
-                std::string left = "Nintendo Switch + ";
-                Tex lt = getText(left, 24, GRAY);
-                drawText(left, 24, GRAY, X0 + 20, y + (BTN_H - lt.h) / 2);
-                int fx = X0 + 20 + lt.w + 10, fw = X0 + CW - 20 - fx;
-                fillRound(fx, y + 7, fw, BTN_H - 14, 9, {150, 150, 150, 255});
-                fillRound(fx + 2, y + 9, fw - 4, BTN_H - 18, 7, {30, 30, 30, 255});
-                bool empty = it.text.empty();
-                std::string val = fit(empty ? T("нажми A и введи текст", "press A and type") : it.text, 24, fw - 24);
-                Tex vt = getText(val, 24, empty ? GRAY : WHITE);
-                drawText(val, 24, empty ? GRAY : WHITE, fx + 12, y + (BTN_H - vt.h) / 2);
-                continue;
-            }
-            int rw = 0;
-            if (!it.right.empty()) {
-                Tex t = getText(it.right, 20, ACCENT);
-                rw = t.w + 30;
-                drawText(it.right, 20, ACCENT, X0 + CW - 20 - t.w, y + (BTN_H - t.h) / 2);
-            }
-            int lx = X0 + 20, mw = 0;
-            if (it.mark) {
-                int bs = 28, bx = X0 + 18, by = y + (BTN_H - bs) / 2, cx = bx + bs / 2, cy = by + bs / 2;
-                fillRound(bx, by, bs, bs, bs / 2, {60, 200, 90, 255});
-                SDL_SetRenderDrawColor(ren, 255, 255, 255, 255);
-                for (int d = -1; d <= 0; d++) {
-                    SDL_RenderDrawLine(ren, cx + d, cy + 8, cx + d, cy - 7);
-                    SDL_RenderDrawLine(ren, cx + d, cy - 8, cx - 7 + d, cy);
-                    SDL_RenderDrawLine(ren, cx + d, cy - 8, cx + 7 + d, cy);
-                }
-                mw = bs + 10;
-                lx += mw;
-            }
-            std::string label = fit(it.text, 24, CW - 40 - rw - mw - (it.stars >= 0 ? 130 : 0));
-            Tex t = getText(label, 24, WHITE);
-            drawText(label, 24, WHITE, lx, y + (BTN_H - t.h) / 2);
-            if (it.stars >= 0) {
-                int scx = lx + t.w + 22;
-                drawStar(scx, y + BTN_H / 2, 10, {255, 210, 50, 255});
-                std::string ns = std::to_string(it.stars);
-                Tex nt = getText(ns, 20, {255, 210, 50, 255});
-                drawText(ns, 20, {255, 210, 50, 255}, scx + 10 + 8, y + (BTN_H - nt.h) / 2);
-            }
+        if (itemY < p.scroll && p.scroll > 0) {
+            p.scroll = std::max(0, p.scroll + (it.h - oldH));
+            clampScroll(p);
         }
+        return; // Decode at most 1 texture per frame to keep 60 FPS silky smooth
     }
-    SDL_RenderSetClipRect(ren, nullptr);
-    if (!p.bottomNote.empty()) drawText(fit(p.bottomNote, 16, CW), 16, GRAY, X0, VIEW_BOT - 26);
-
-    drawRect(0, 0, SW, VIEW_TOP - 8, {45, 45, 45, 255});
-    std::string verLabel = std::string("v") + APP_VERSION_STR;
-    std::string exitLabel = T("+  Выход", "+  Exit");
-    Tex et = getText(exitLabel, 20, WHITE);
-    int ew = et.w + 32;
-    fillRound(SW - 40 - ew, 17, ew, 38, 19, {70, 70, 70, 255});
-    drawText(exitLabel, 20, WHITE, SW - 40 - ew + 16, 17 + (38 - et.h) / 2);
-    int vw = 0;
-    if (stackPages.size() == 1) {
-        Tex vt = getText(verLabel, 16, GRAY);
-        vw = vt.w + 16;
-        drawText(verLabel, 16, GRAY, SW - 40 - ew - vw + 4, 17 + (38 - vt.h) / 2);
-    }
-    int sbw = 0;
-    if (p.hasRepo) {
-        std::string ns = std::to_string(p.repo.stars);
-        Tex nt = getText(ns, 22, WHITE);
-        int sr = 11, rightEdge = SW - 40 - ew - 18;
-        sbw = nt.w + 8 + 2 * sr + 24;
-        drawStar(rightEdge - sr, 17 + 19, sr, {255, 210, 50, 255});
-        drawText(ns, 22, WHITE, rightEdge - 2 * sr - 8 - nt.w, 17 + (38 - nt.h) / 2);
-    }
-    drawText(fit(p.titleFn ? p.titleFn() : p.title, 30, SW - 60 - ew - vw - 60 - sbw), 30, WHITE, 60, 17);
-    drawRect(30, 70, SW - 60, 2, {220, 220, 220, 255});
-    drawRect(0, VIEW_BOT + 8, SW, SH - VIEW_BOT, {45, 45, 45, 255});
-    drawRect(30, VIEW_BOT + 13, SW - 60, 2, {220, 220, 220, 255});
-
-    int hx = 40;
-    xHint = {0, 0, 0, 0};
-    minusHint = {0, 0, 0, 0};
-    zrHint = {0, 0, 0, 0};
-    zlHint = {0, 0, 0, 0};
-    bool mainPg = stackPages.size() == 1;
-    struct Hint { std::string key, label; int heart; };
-    std::vector<Hint> hints;
-    if (mainPg) {
-        hints.push_back({"-", T("Настройки", "Settings"), 4});
-        hints.push_back({"ZL", T("Сортировка", "Sort"), 5});
-        hints.push_back({"ZR", T("Избранное", "Favorites"), 2});
-        hints.push_back({"X", T("Поиск", "Search"), 3});
-        hints.push_back({"L/R", T("Страница", "Page"), -1});
-        hints.push_back({"B", T("Обновить", "Refresh"), 7});
-    } else {
-        hints.push_back({"A", T("Открыть", "Open"), -1});
-        hints.push_back({p.favMode == 2 ? "B/ZL" : "B", T("Назад", "Back"), -1});
-        hints.push_back({"L/R", T("Страница", "Page"), -1});
-    }
-    if (mainPg) {
-    } else if (p.favMode == 1) {
-        bool fv = isFavName(p.repo.name);
-        hints.push_back({"X", fv ? T("Из избранного", "Unfavorite") : T("В избранное", "Favorite"), fv ? 1 : 0});
-    } else if (p.favMode == 2) {
-        hints.push_back({"X", T("Убрать из избранного", "Remove from favorites"), 1});
-    }
-    for (auto& h : hints) {
-        int startX = hx;
-        int hf = mainPg ? 18 : 20, hg = mainPg ? 16 : 26;
-        Tex kt = getText(h.key, hf, WHITE);
-        drawText(h.key, hf, WHITE, hx, 678 + (20 - hf));
-        hx += kt.w + 8;
-        Tex lt = getText(h.label, hf, WHITE);
-        drawText(h.label, hf, WHITE, hx, 678 + (20 - hf));
-        hx += lt.w;
-        if (h.heart >= 0) {
-            hx += 8;
-            if (h.heart <= 2) drawHeart(hx + 10, 690, 10, h.heart != 0 ? SDL_Color{255, 210, 50, 255} : SDL_Color{235, 235, 235, 255});
-            else drawHintIcon(h.heart, hx + 11, 690, {235, 235, 235, 255});
-            hx += 22;
-        }
-        SDL_Rect r = {startX - 8, 668, hx - startX + 16, 36};
-        if (h.key == "X") xHint = r;
-        if (h.key == "-") minusHint = r;
-        if (h.key == "ZR") zrHint = r;
-        if (h.key == "ZL" && mainPg) zlHint = r;
-        hx += hg;
-    }
-    yPill = {0, 0, 0, 0};
-    if (currentYAction(p)) {
-        std::string label = mainPg ? T("Релизы", "Releases") : T("Скачать (релизы)", "Download (releases)");
-        Tex t = getText(label, 22, WHITE);
-        Tex yk = getText("Y", 22, WHITE);
-        int w = yk.w + 8 + t.w + 8 + 22 + 36;
-        yPill = {SW - 40 - w, 664, w, 44};
-        fillRound(yPill.x, yPill.y, yPill.w, yPill.h, 12, {80, 80, 80, 255});
-        int tx = yPill.x + 18;
-        drawText("Y", 22, WHITE, tx, yPill.y + (yPill.h - yk.h) / 2);
-        tx += yk.w + 8;
-        drawText(label, 22, WHITE, tx, yPill.y + (yPill.h - t.h) / 2);
-        tx += t.w + 8;
-        drawHintIcon(6, tx + 11, yPill.y + yPill.h / 2, {235, 235, 235, 255});
-    }
-
-    int vh = VIEW_BOT - VIEW_TOP;
-    if (p.contentH > vh) {
-        fillRound(1232, VIEW_TOP, 8, vh, 4, {70, 70, 70, 255});
-        int th = std::max(40, vh * vh / p.contentH);
-        int mx = p.contentH - vh;
-        int ty = VIEW_TOP + (int)((long long)(vh - th) * p.scroll / mx);
-        fillRound(1232, ty, 8, th, 4, {200, 200, 200, 255});
-    }
-
-    if (SDL_GetTicks() < toastUntil) {
-        Tex t = getText(toastText, 35, WHITE, 1100);
-        int bw = t.w + 44, bh = t.h + 26;
-        int bx = (SW - bw) / 2, by = VIEW_BOT - bh - 70;
-        fillRound(bx, by, bw, bh, 18, {20, 20, 20, 192});
-        drawText(toastText, 35, WHITE, bx + 22, by + 13, 1100);
-    }
-    SDL_RenderPresent(ren);
 }
 
-// ---------- markdown ----------
-static std::string trimStr(const std::string& s) {
-    size_t a = s.find_first_not_of(" \t");
-    if (a == std::string::npos) return "";
-    size_t b = s.find_last_not_of(" \t");
-    return s.substr(a, b - a + 1);
-}
+// ---------- Markdown Builder (with GitHub Callouts & Fixed Inline Code) ----------
 
-static std::string decodeEntities(std::string s) {
-    static const char* from[] = {"&nbsp;", "&amp;", "&lt;", "&gt;", "&quot;", "&#39;"};
-    static const char* to[] = {" ", "&", "<", ">", "\"", "'"};
-    for (int k = 0; k < 6; k++) {
-        size_t pos = 0;
-        std::string f = from[k];
-        while ((pos = s.find(f, pos)) != std::string::npos) { s.replace(pos, f.size(), to[k]); pos += 1; }
-    }
-    return s;
-}
-
-static std::string inl(const std::string& s) { return trimStr(decodeEntities(stripInline(s))); }
-
-static void extractImages(std::string& line, std::vector<std::string>& urls) {
-    std::string out;
-    size_t i = 0;
-    while (i < line.size()) {
-        if (line.compare(i, 2, "![") == 0) {
-            size_t cb = line.find("](", i);
-            size_t pe = cb == std::string::npos ? cb : line.find(')', cb);
-            if (pe != std::string::npos) {
-                std::string u = line.substr(cb + 2, pe - cb - 2);
-                size_t sp = u.find(' ');
-                if (sp != std::string::npos) u = u.substr(0, sp);
-                urls.push_back(u);
-                i = pe + 1;
-                continue;
-            }
-        }
-        if (line.compare(i, 4, "<img") == 0) {
-            size_t e = line.find('>', i);
-            if (e != std::string::npos) {
-                std::string tag = line.substr(i, e - i);
-                size_t s = tag.find("src=");
-                if (s != std::string::npos && s + 5 < tag.size()) {
-                    char q = tag[s + 4];
-                    if (q == '"' || q == '\'') {
-                        size_t e2 = tag.find(q, s + 5);
-                        if (e2 != std::string::npos) urls.push_back(tag.substr(s + 5, e2 - s - 5));
-                    }
-                }
-                i = e + 1;
-                continue;
-            }
-        }
-        out += line[i++];
-    }
-    line = out;
-}
-
-static std::string resolveUrl(const std::string& repoFull, std::string u) {
-    if (u.rfind("http://", 0) == 0 || u.rfind("https://", 0) == 0) return u;
-    if (u.rfind("//", 0) == 0) return "https:" + u;
-    while (u.rfind("./", 0) == 0) u = u.substr(2);
-    while (!u.empty() && u[0] == '/') u = u.substr(1);
-    return "https://raw.githubusercontent.com/" + repoFull + "/HEAD/" + u;
-}
-
-static bool skipImage(const std::string& url) {
-    std::string l = url;
-    for (auto& c : l) c = (char)tolower((unsigned char)c);
-    size_t q = l.find('?');
-    std::string path = q == std::string::npos ? l : l.substr(0, q);
-    if (path.size() >= 4 && path.compare(path.size() - 4, 4, ".svg") == 0) return true;
-    if (l.find("shields.io") != std::string::npos || l.find("badge") != std::string::npos) return true;
-    return false;
-}
-
-static void addImage(Page& p, ImgLoader* L, const std::string& repoFull, const std::string& rawUrl) {
-    if (!L || L->slots.size() >= 12 || rawUrl.empty()) return;
-    std::string url = resolveUrl(repoFull, rawUrl);
-    if (skipImage(url)) return;
+static void addMarkdownImage(Page& p, ImgLoader* L, const std::string& repoFull, const std::string& branch, const std::string& rawUrl) {
+    if (!L || L->slots.size() >= 20 || rawUrl.empty()) return;
+    std::string url = resolveGitHubImageUrl(repoFull, branch, rawUrl);
+    if (url.empty() || shouldSkipBadgeImage(url)) return;
     L->slots.emplace_back(new ImgSlot());
     L->slots.back()->url = url;
     Item& it = pushItem(p, K_IMAGE);
     it.img = L->slots.back().get();
 }
 
-static void buildMarkdown(Page& p, const std::string& md, const std::string& repoFull, ImgLoader* L) {
+static void buildMarkdown(Page& p, const std::string& md, const std::string& repoFull, const std::string& branch, ImgLoader* L) {
+    const Palette& pal = curTheme();
     std::istringstream ss(md);
     std::string line, para, code;
     bool inCode = false;
     int codeLines = 0;
+    SDL_Color activeAlertCol = {0, 0, 0, 0};
+
     auto flushPara = [&]() {
-        if (!para.empty()) { addText(p, para, 20, WHITE, 14); para.clear(); }
+        if (!para.empty()) {
+            addText(p, para, 20, pal.textPrimary, 13);
+            para.clear();
+        }
     };
+
     while (std::getline(ss, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         std::string tl = trimStr(line);
@@ -1244,30 +1418,53 @@ static void buildMarkdown(Page& p, const std::string& md, const std::string& rep
             if (inCode) {
                 if (!code.empty()) {
                     Item& it = pushItem(p, K_TEXT);
-                    it.text = code; it.size = 17; it.col = {220, 220, 220, 255}; it.code = true; it.gap = 12;
+                    it.text = sanitizeUtf8(code);
+                    it.size = 17;
+                    it.col = pal.textPrimary;
+                    it.code = true;
+                    it.gap = 14;
                 }
                 code.clear(); codeLines = 0; inCode = false;
-            } else { flushPara(); inCode = true; }
+            } else {
+                flushPara();
+                inCode = true;
+            }
             continue;
         }
         if (inCode) {
-            if (codeLines < 80) { if (!code.empty()) code += "\n"; code += line; codeLines++; }
+            if (codeLines < 90) {
+                if (!code.empty()) code += "\n";
+                code += line;
+                codeLines++;
+            }
             continue;
         }
+
         std::vector<std::string> imgs;
         extractImages(line, imgs);
-        if (!imgs.empty()) { flushPara(); for (auto& u : imgs) addImage(p, L, repoFull, u); }
+        if (!imgs.empty()) {
+            flushPara();
+            for (const auto& u : imgs) addMarkdownImage(p, L, repoFull, branch, u);
+        }
+
         size_t a = line.find_first_not_of(" \t");
-        if (a == std::string::npos) { flushPara(); continue; }
+        if (a == std::string::npos) {
+            flushPara();
+            activeAlertCol = {0, 0, 0, 0};
+            continue;
+        }
         int lead = 0;
         for (size_t k = 0; k < a; k++) lead += line[k] == '\t' ? 4 : 1;
         std::string t = line.substr(a);
+
+        if (t[0] != '>') activeAlertCol = {0, 0, 0, 0};
 
         if (t.size() >= 3 && t.find_first_not_of("-*_ ") == std::string::npos) {
             flushPara();
             pushItem(p, K_RULE);
             continue;
         }
+
         int hl = 0;
         if (t[0] == '#') {
             while (hl < (int)t.size() && t[hl] == '#') hl++;
@@ -1277,466 +1474,596 @@ static void buildMarkdown(Page& p, const std::string& md, const std::string& rep
         }
         if (hl > 0) {
             flushPara();
-            std::string text = inl(t[0] == '#' ? t.substr(hl + 1) : t);
+            std::string text = stripInline(t[0] == '#' ? t.substr(hl + 1) : t);
             if (!text.empty()) {
-                static const int sizes[7] = {20, 36, 31, 27, 24, 22, 20};
+                static const int sizes[7] = {20, 32, 28, 24, 22, 20, 19};
                 Item& it = pushItem(p, K_TEXT);
-                it.text = text; it.size = sizes[hl]; it.bold = true; it.gap = 14; it.underline = hl <= 2;
-                it.col = WHITE;
+                it.text = text;
+                it.size = sizes[hl];
+                it.bold = true;
+                it.gap = 12;
+                it.underline = (hl <= 2);
+                it.col = pal.textPrimary;
             }
             continue;
         }
+
         if (t[0] == '>') {
             flushPara();
-            std::string q = inl(t.substr(1));
+            std::string rawQ = trimStr(t.substr(1));
+            if (rawQ.rfind("[!", 0) == 0) {
+                std::string upper = rawQ;
+                for (char& ch : upper) ch = (char)std::toupper((unsigned char)ch);
+                std::string label;
+                if (upper.rfind("[!NOTE]", 0) == 0) { activeAlertCol = pal.accent; label = T("Примечание", "Note"); }
+                else if (upper.rfind("[!TIP]", 0) == 0) { activeAlertCol = pal.green; label = T("Совет", "Tip"); }
+                else if (upper.rfind("[!IMPORTANT]", 0) == 0) { activeAlertCol = pal.pink; label = T("Важно", "Important"); }
+                else if (upper.rfind("[!WARNING]", 0) == 0) { activeAlertCol = pal.gold; label = T("Внимание", "Warning"); }
+                else if (upper.rfind("[!CAUTION]", 0) == 0) { activeAlertCol = pal.red; label = T("Осторожно", "Caution"); }
+                if (!label.empty()) {
+                    Item& it = pushItem(p, K_TEXT);
+                    it.text = label;
+                    it.size = 19;
+                    it.bold = true;
+                    it.col = activeAlertCol;
+                    it.quoteCol = activeAlertCol;
+                    it.bar = true;
+                    it.gap = 4;
+                    continue;
+                }
+            }
+            std::string q = stripInline(rawQ);
             if (!q.empty()) {
                 Item& it = pushItem(p, K_TEXT);
-                it.text = q; it.size = 19; it.col = GRAY; it.bar = true; it.gap = 6;
+                it.text = q;
+                it.size = 19;
+                it.col = (activeAlertCol.a != 0) ? pal.textPrimary : pal.textSecondary;
+                it.quoteCol = activeAlertCol;
+                it.bar = true;
+                it.gap = 6;
             }
             continue;
         }
+
         bool bullet = t.size() > 2 && (t[0] == '-' || t[0] == '*' || t[0] == '+') && t[1] == ' ';
         size_t d = 0;
-        while (d < t.size() && isdigit((unsigned char)t[d])) d++;
+        while (d < t.size() && std::isdigit((unsigned char)t[d])) d++;
         bool num = d > 0 && d + 1 < t.size() && t[d] == '.' && t[d + 1] == ' ';
         if (bullet || num) {
             flushPara();
-            std::string body = inl(t.substr(bullet ? 2 : d + 2));
+            std::string body = stripInline(t.substr(bullet ? 2 : d + 2));
             if (!body.empty()) {
                 Item& it = pushItem(p, K_TEXT);
                 it.text = (bullet ? std::string("\xE2\x80\xA2 ") : t.substr(0, d + 1) + " ") + body;
-                it.size = 20; it.indent = 24 + (lead / 2) * 24; it.gap = 5;
+                it.size = 20;
+                it.col = pal.textPrimary;
+                it.indent = 20 + (lead / 2) * 22;
+                it.gap = 6;
             }
             continue;
         }
+
         if (t[0] == '|') {
             flushPara();
             if (t.find_first_not_of("|-: \t") == std::string::npos) continue;
             std::string row, cell;
             std::istringstream cs(t);
             while (std::getline(cs, cell, '|')) {
-                std::string c = inl(cell);
+                std::string c = stripInline(cell);
                 if (c.empty()) continue;
                 if (!row.empty()) row += "   |   ";
                 row += c;
             }
             if (!row.empty()) {
                 Item& it = pushItem(p, K_TEXT);
-                it.text = row; it.size = 18; it.gap = 4; it.col = {225, 225, 225, 255};
+                it.text = row;
+                it.size = 18;
+                it.gap = 5;
+                it.col = pal.textSecondary;
             }
             continue;
         }
-        std::string c = inl(t);
+
+        std::string c = stripInline(t);
         if (c.empty()) continue;
         if (!para.empty()) para += " ";
         para += c;
     }
     if (inCode && !code.empty()) {
         Item& it = pushItem(p, K_TEXT);
-        it.text = code; it.size = 17; it.code = true; it.gap = 12;
+        it.text = sanitizeUtf8(code);
+        it.size = 17;
+        it.col = pal.textPrimary;
+        it.code = true;
+        it.gap = 14;
     }
     flushPara();
 }
 
-// ---------- favorites ----------
-static void saveFavs(const std::string& msg) {
-    bool ok = saveSettings();
-    toast(msg + "\n" + (ok ? T("Настройки сохранены", "Settings saved") : T("Не удалось сохранить настройки", "Failed to save settings")));
+// ---------- Page Renderer (Header, Tabs, Cards, Repo Header, Footer) ----------
+
+static void drawRepoCardItem(const Item& it, int y, bool focused) {
+    const Palette& pal = curTheme();
+    int ch = it.h - it.gap;
+    const Repo& r = it.cardRepo;
+
+    uiFillRound(ren, X0, y, CW, ch, 12, focused ? pal.cardFocusBg : pal.cardBg);
+    if (focused) {
+        uiStrokeRound(ren, X0 - 2, y - 2, CW + 4, ch + 4, 14, 3, pal.focusRing);
+    } else {
+        uiStrokeRound(ren, X0, y, CW, ch, 12, 1, pal.cardBorder);
+    }
+
+    // Right side metadata: [● Lang] [★ Stars] [Timestamp]
+    int rightX = X0 + CW - 18;
+    std::string dtStr = fmtTime(r.updated);
+    Tex dtTex = getText(dtStr, 17, pal.textMuted);
+    rightX -= dtTex.w;
+    drawText(dtStr, 17, pal.textMuted, rightX, y + 15);
+    rightX -= 16;
+
+    if (r.stars > 0) {
+        std::string stStr = std::to_string(r.stars);
+        Tex stTex = getText(stStr, 17, pal.gold, 0, 1);
+        rightX -= stTex.w;
+        drawText(stStr, 17, pal.gold, rightX, y + 15, 0, 1);
+        rightX -= 18;
+        uiDrawIcon(ren, ICON_STAR, rightX + 6, y + 24, 15, pal.gold);
+        rightX -= 14;
+    }
+
+    if (!r.lang.empty()) {
+        std::string lg = fitText(r.lang, 16, 110);
+        Tex lgTex = getText(lg, 16, pal.textSecondary);
+        rightX -= lgTex.w;
+        drawText(lg, 16, pal.textSecondary, rightX, y + 16);
+        rightX -= 14;
+        SDL_Color lc = languageColor(r.lang);
+        uiFillRound(ren, rightX, y + 20, 10, 10, 5, lc);
+        rightX -= 14;
+    }
+
+    // Left side: owner / repo-name + badges
+    int lx = X0 + 18;
+    std::string owner = repoOwnerOf(r.name);
+    std::string shortName = repoShortOf(r.name);
+    int maxTitleW = std::max(160, rightX - lx - 170);
+
+    if (!owner.empty()) {
+        std::string ow = fitText(owner + " / ", 21, maxTitleW / 2);
+        Tex owT = getText(ow, 21, pal.textSecondary);
+        drawText(ow, 21, pal.textSecondary, lx, y + 12);
+        lx += owT.w;
+        maxTitleW = std::max(80, maxTitleW - owT.w);
+    }
+    std::string rn = fitText(shortName, 22, maxTitleW, 1);
+    Tex rnT = getText(rn, 22, pal.textPrimary, 0, 1);
+    drawText(rn, 22, pal.textPrimary, lx, y + 11, 0, 1);
+    lx += rnT.w + 12;
+
+    if (isFavName(r.name)) {
+        uiDrawIcon(ren, ICON_HEART_FILL, lx + 8, y + 24, 16, pal.pink);
+        lx += 24;
+    }
+
+    if (it.favFresh && lx + 85 < rightX) {
+        lx += drawBadgePill(T("НОВОЕ", "NEW"), lx, y + 12, 24, pal.greenSoftBg, pal.green) + 8;
+    }
+
+    const InstalledInfo* inst = findInstalled(r.name);
+    if (inst && !r.latestTag.empty() && isNewerVer(r.latestTag, inst->tag)) {
+        if (lx + 120 < rightX) {
+            std::string b = inst->tag + " -> " + r.latestTag;
+            lx += drawBadgePill(fitText(b, 14, rightX - lx - 28, 1), lx, y + 12, 24, pal.goldSoftBg, pal.gold, ICON_REFRESH, 14) + 8;
+        }
+    } else if (inst) {
+        if (lx + 90 < rightX) {
+            lx += drawBadgePill(fitText(inst->tag, 14, 100, 1), lx, y + 12, 24, pal.accentSoftBg, pal.accent, ICON_CHECK, 14) + 8;
+        }
+    } else if (!r.latestTag.empty() && lx + 80 < rightX) {
+        lx += drawBadgePill(fitText(r.latestTag, 14, 100, 1), lx, y + 12, 24, pal.greenSoftBg, pal.green, ICON_TAG, 14) + 8;
+    }
+
+    // Description inside card
+    if (!r.desc.empty()) {
+        std::string d = cutUtf8(r.desc, 190);
+        SDL_Rect oldClip;
+        SDL_RenderGetClipRect(ren, &oldClip);
+        SDL_Rect descClip = {X0 + 16, y + 44, CW - 32, ch - 48};
+        SDL_Rect inter;
+        if (SDL_IntersectRect(&oldClip, &descClip, &inter)) {
+            SDL_RenderSetClipRect(ren, &inter);
+            drawText(d, 18, pal.textSecondary, X0 + 18, y + 45, CW - 36);
+            SDL_RenderSetClipRect(ren, &oldClip);
+        }
+    }
 }
+
+static void drawRepoHeaderItem(const Item& it, int y) {
+    const Palette& pal = curTheme();
+    int ch = it.h - it.gap;
+    const Repo& r = it.cardRepo;
+
+    uiFillRound(ren, X0, y, CW, ch, 14, pal.cardBg);
+    uiStrokeRound(ren, X0, y, CW, ch, 14, 1, pal.cardBorder);
+
+    int cy = y + 16;
+    int lx = X0 + 22;
+
+    // Stats row: Lang • Stars • Forks • License • Updated
+    if (!r.lang.empty()) {
+        uiFillRound(ren, lx, cy + 6, 11, 11, 5, languageColor(r.lang));
+        lx += 17;
+        Tex lt = getText(r.lang, 18, pal.textPrimary, 0, 1);
+        drawText(r.lang, 18, pal.textPrimary, lx, cy, 0, 1);
+        lx += lt.w + 22;
+    }
+
+    uiDrawIcon(ren, ICON_STAR, lx + 8, cy + 11, 17, pal.gold);
+    lx += 22;
+    std::string st = std::to_string(r.stars);
+    Tex stT = getText(st, 18, pal.gold, 0, 1);
+    drawText(st, 18, pal.gold, lx, cy, 0, 1);
+    lx += stT.w + 22;
+
+    if (r.forks > 0) {
+        uiDrawIcon(ren, ICON_FORK, lx + 8, cy + 11, 17, pal.textSecondary);
+        lx += 22;
+        std::string fk = std::to_string(r.forks);
+        Tex fkT = getText(fk, 18, pal.textSecondary);
+        drawText(fk, 18, pal.textSecondary, lx, cy);
+        lx += fkT.w + 22;
+    }
+
+    if (!r.license.empty()) {
+        lx += drawBadgePill(r.license, lx, cy - 1, 24, pal.pillBg, pal.textSecondary, ICON_NONE, 14) + 16;
+    }
+    if (r.archived) {
+        lx += drawBadgePill(T("Архив", "Archived"), lx, cy - 1, 24, pal.goldSoftBg, pal.gold, ICON_NONE, 14) + 16;
+    }
+
+    std::string upd = T("Обновлено: ", "Updated: ") + fmtTime(r.updated);
+    Tex ut = getText(upd, 17, pal.textMuted);
+    if (lx + ut.w < X0 + CW - 20) {
+        drawText(upd, 17, pal.textMuted, X0 + CW - 22 - ut.w, cy + 1);
+    }
+    cy += 34;
+
+    if (!r.desc.empty()) {
+        cy += drawText(r.desc, 20, pal.textPrimary, X0 + 22, cy, CW - 44) + 12;
+    }
+
+    if (!r.topics.empty()) {
+        int tx = X0 + 22;
+        for (const auto& tp : r.topics) {
+            Tex tt = getText(tp, 14, pal.accent, 0, 1);
+            if (tx + tt.w + 24 > X0 + CW - 20) break;
+            tx += drawBadgePill(tp, tx, cy, 24, pal.accentSoftBg, pal.accent, ICON_NONE, 14) + 8;
+        }
+        cy += 32;
+    }
+
+    const InstalledInfo* inst = findInstalled(r.name);
+    if (inst) {
+        std::string info = T("Установлено на консоли: ", "Installed on console: ") + inst->tag + "  (" + inst->path + ")";
+        SDL_Color ic = (!r.latestTag.empty() && isNewerVer(r.latestTag, inst->tag)) ? pal.gold : pal.green;
+        uiDrawIcon(ren, ICON_CHECK, X0 + 30, cy + 11, 16, ic);
+        drawText(fitText(info, 17, CW - 72, 1), 17, ic, X0 + 44, cy, 0, 1);
+    }
+}
+
+static void drawPage(Page& p) {
+    const Palette& pal = curTheme();
+    SDL_SetRenderDrawColor(ren, pal.bg.r, pal.bg.g, pal.bg.b, 255);
+    SDL_RenderClear(ren);
+
+    int vTop = viewTop(p);
+    int vBot = viewBot();
+
+    // 1. Scrollable Content Area
+    SDL_Rect clip = {0, vTop, SW, vBot - vTop};
+    SDL_Rect wide = {0, vTop - 4, SW, vBot - vTop + 8};
+    SDL_RenderSetClipRect(ren, &clip);
+
+    for (size_t i = 0; i < p.items.size(); i++) {
+        Item& it = p.items[i];
+        int y = vTop + it.y - p.scroll;
+        if (it.h == 0 || y + it.h < vTop || y > vBot) continue;
+
+        if (it.kind == K_REPO_CARD) {
+            SDL_RenderSetClipRect(ren, &wide);
+            drawRepoCardItem(it, y, (int)i == p.focus);
+            SDL_RenderSetClipRect(ren, &clip);
+        } else if (it.kind == K_REPO_HEADER) {
+            drawRepoHeaderItem(it, y);
+        } else if (it.kind == K_TEXT) {
+            int wrapW = CW - it.indent - (it.code ? 28 : 0) - (it.bar ? 22 : 0);
+            int style = it.bold ? 1 : 0;
+            Tex t = getText(it.text, it.size, it.col, wrapW, style);
+            int tx = X0 + it.indent;
+            if (it.code) {
+                uiFillRound(ren, tx, y, CW - it.indent, t.h + 18, 10, pal.codeBg);
+                uiStrokeRound(ren, tx, y, CW - it.indent, t.h + 18, 10, 1, pal.cardBorder);
+                drawText(it.text, it.size, it.col, tx + 14, y + 9, wrapW, style);
+            } else if (it.bar) {
+                SDL_Color bc = (it.quoteCol.a != 0) ? it.quoteCol : pal.quoteBar;
+                uiFillRound(ren, tx, y, 4, t.h, 2, bc);
+                drawText(it.text, it.size, it.col, tx + 18, y, wrapW, style);
+            } else {
+                drawText(it.text, it.size, it.col, tx, y, wrapW, style);
+            }
+            if (it.underline) uiFillRect(ren, X0, y + t.h + 5, CW, 1, pal.divider);
+        } else if (it.kind == K_RULE) {
+            uiFillRect(ren, X0, y + 10, CW, 1, pal.divider);
+        } else if (it.kind == K_IMAGE) {
+            ImgSlot* s = it.img;
+            if (s && s->state.load() == 4 && s->tex) {
+                SDL_Rect r = {X0 + (CW - s->w) / 2, y + 8, s->w, s->h};
+                SDL_RenderCopy(ren, s->tex, nullptr, &r);
+            } else {
+                drawText(T("Загрузка изображения...", "Loading image..."), 16, pal.textMuted, X0 + 4, y + 6);
+            }
+        } else if (it.kind == K_BUTTON) {
+            bool foc = ((int)i == p.focus);
+            SDL_Color bg = it.primaryBtn
+                         ? (foc ? pal.green : pal.greenSoftBg)
+                         : (foc ? pal.cardFocusBg : pal.cardBg);
+            SDL_RenderSetClipRect(ren, &wide);
+            uiFillRound(ren, X0, y, CW, BTN_H, 11, bg);
+            if (foc) uiStrokeRound(ren, X0 - 2, y - 2, CW + 4, BTN_H + 4, 13, 3, pal.focusRing);
+            else uiStrokeRound(ren, X0, y, CW, BTN_H, 11, 1, it.primaryBtn ? pal.green : pal.cardBorder);
+            SDL_RenderSetClipRect(ren, &clip);
+
+            if (it.field) {
+                std::string prefix = gSet.globalSearch ? "GitHub: " : (categoryBaseQuery(gCategory) + " + ");
+                Tex lt = getText(prefix, 20, pal.textSecondary);
+                drawText(prefix, 20, pal.textSecondary, X0 + 18, y + (BTN_H - lt.h) / 2);
+                int fx = X0 + 18 + lt.w + 8, fw = X0 + CW - 18 - fx;
+                uiFillRound(ren, fx, y + 7, fw, BTN_H - 14, 8, pal.bg);
+                uiStrokeRound(ren, fx, y + 7, fw, BTN_H - 14, 8, 1, pal.cardBorder);
+                bool empty = it.text.empty();
+                std::string val = fitText(empty ? T("нажми A и введи запрос...", "press A and type query...") : it.text, 20, fw - 24);
+                Tex vt = getText(val, 20, empty ? pal.textMuted : pal.textPrimary);
+                drawText(val, 20, empty ? pal.textMuted : pal.textPrimary, fx + 12, y + (BTN_H - vt.h) / 2);
+                continue;
+            }
+
+            int rw = 0;
+            if (!it.right.empty()) {
+                SDL_Color rc = (it.primaryBtn && foc) ? pal.textPrimary : pal.accent;
+                Tex rt = getText(it.right, 19, rc, 0, 1);
+                rw = rt.w + 28;
+                drawText(it.right, 19, rc, X0 + CW - 20 - rt.w, y + (BTN_H - rt.h) / 2, 0, 1);
+            }
+
+            int lx = X0 + 18;
+            if (it.icon != ICON_NONE) {
+                SDL_Color ic = (it.primaryBtn && !foc) ? pal.green
+                             : (it.icon == ICON_HEART_FILL ? pal.pink : pal.accent);
+                if (it.primaryBtn && foc) ic = pal.textPrimary;
+                uiDrawIcon(ren, it.icon, lx + 10, y + BTN_H / 2, 20, ic);
+                lx += 30;
+            }
+            SDL_Color tc = (it.primaryBtn && !foc) ? pal.green : pal.textPrimary;
+            std::string label = fitText(it.text, 21, X0 + CW - 24 - rw - lx, it.primaryBtn ? 1 : 0);
+            Tex lt = getText(label, 21, tc, 0, it.primaryBtn ? 1 : 0);
+            drawText(label, 21, tc, lx, y + (BTN_H - lt.h) / 2, 0, it.primaryBtn ? 1 : 0);
+        }
+    }
+    SDL_RenderSetClipRect(ren, nullptr);
+
+    if (!p.bottomNote.empty()) {
+        drawText(fitText(p.bottomNote, 15, CW), 15, pal.textMuted, X0, vBot - 22);
+    }
+
+    // 2. Top Header Bar
+    uiFillRect(ren, 0, 0, SW, HEADER_H, pal.headerBg);
+    uiFillRect(ren, 0, HEADER_H - 1, SW, 1, pal.divider);
+
+    std::string exitLbl = T("+ Выход", "+ Exit");
+    Tex exT = getText(exitLbl, 17, pal.textSecondary, 0, 1);
+    int exW = exT.w + 26;
+    exitBtnRect = {SW - 28 - exW, (HEADER_H - 34) / 2, exW, 34};
+    uiFillRound(ren, exitBtnRect.x, exitBtnRect.y, exitBtnRect.w, exitBtnRect.h, 17, pal.pillBg);
+    drawText(exitLbl, 17, pal.textSecondary, exitBtnRect.x + 13, exitBtnRect.y + (34 - exT.h) / 2, 0, 1);
+
+    int rightLimit = exitBtnRect.x - 14;
+
+    // Auth / Account chip on main screen
+    authChipRect = {0, 0, 0, 0};
+    bool mainPg = (stackPages.size() == 1);
+    if (mainPg) {
+        std::string authStr = !gGithubUser.empty() ? ("@" + gGithubUser)
+                            : (!gGithubToken.empty() ? std::string("GitHub Token") : T("Войти (QR)", "Sign in (QR)"));
+        SDL_Color authFg = !gGithubToken.empty() ? pal.green : pal.accent;
+        SDL_Color authBg = !gGithubToken.empty() ? pal.greenSoftBg : pal.accentSoftBg;
+        Tex at = getText(authStr, 15, authFg, 0, 1);
+        int aw = at.w + 40;
+        authChipRect = {rightLimit - aw, (HEADER_H - 32) / 2, aw, 32};
+        drawBadgePill(authStr, authChipRect.x, authChipRect.y, 32, authBg, authFg, ICON_USER, 15);
+        rightLimit = authChipRect.x - 12;
+
+        std::string ver = std::string("v") + APP_VERSION_STR;
+        Tex vt = getText(ver, 15, pal.textMuted);
+        rightLimit -= vt.w;
+        drawText(ver, 15, pal.textMuted, rightLimit, (HEADER_H - vt.h) / 2);
+        rightLimit -= 16;
+    } else if (p.hasRepo) {
+        std::string ns = std::to_string(p.repo.stars);
+        Tex nt = getText(ns, 18, pal.gold, 0, 1);
+        rightLimit -= nt.w;
+        drawText(ns, 18, pal.gold, rightLimit, (HEADER_H - nt.h) / 2, 0, 1);
+        rightLimit -= 22;
+        uiDrawIcon(ren, ICON_STAR, rightLimit + 9, HEADER_H / 2, 17, pal.gold);
+        rightLimit -= 14;
+    }
+
+    std::string rawTitle = p.titleFn ? p.titleFn() : p.title;
+    std::string fittedTitle = fitText(rawTitle, 24, std::max(140, rightLimit - 36), 1);
+    Tex titleT = getText(fittedTitle, 24, pal.textPrimary, 0, 1);
+    drawText(fittedTitle, 24, pal.textPrimary, 36, (HEADER_H - titleT.h) / 2, 0, 1);
+
+    // 3. Category Tabs Bar (Main Screen)
+    tabRects.clear();
+    if (p.showTabs) {
+        uiFillRect(ren, 0, HEADER_H, SW, TABBAR_H, pal.tabBarBg);
+        uiFillRect(ren, 0, HEADER_H + TABBAR_H - 1, SW, 1, pal.divider);
+
+        int tx = 28;
+        // [L] bumper hint
+        Tex lKey = getText("L", 14, pal.keyText, 0, 1);
+        uiFillRound(ren, tx, HEADER_H + 10, 28, 24, 6, pal.keyBg);
+        drawText("L", 14, pal.keyText, tx + (28 - lKey.w) / 2, HEADER_H + 10 + (24 - lKey.h) / 2, 0, 1);
+        tx += 38;
+
+        for (int c = 0; c < NUM_CATEGORIES; c++) {
+            bool active = (!gSet.globalSearch || gQuery.empty()) && (c == gCategory);
+            std::string lbl = categoryLabel(c);
+            SDL_Color fg = active ? pal.accent : pal.textSecondary;
+            Tex ct = getText(lbl, 17, fg, 0, active ? 1 : 0);
+            int tw = ct.w + 26;
+            SDL_Rect tr = {tx, HEADER_H + 5, tw, TABBAR_H - 10};
+            tabRects.push_back(tr);
+            if (active) {
+                uiFillRound(ren, tr.x, tr.y, tr.w, tr.h, 8, pal.tabActiveBg);
+                uiFillRect(ren, tr.x + 8, HEADER_H + TABBAR_H - 3, tr.w - 16, 3, pal.tabActiveBorder);
+            }
+            drawText(lbl, 17, fg, tr.x + 13, HEADER_H + (TABBAR_H - ct.h) / 2, 0, active ? 1 : 0);
+            tx += tw + 8;
+        }
+
+        // [R] bumper hint
+        Tex rKey = getText("R", 14, pal.keyText, 0, 1);
+        uiFillRound(ren, tx + 2, HEADER_H + 10, 28, 24, 6, pal.keyBg);
+        drawText("R", 14, pal.keyText, tx + 2 + (28 - rKey.w) / 2, HEADER_H + 10 + (24 - rKey.h) / 2, 0, 1);
+
+        // Active global search badge on right side of tab bar
+        if (!gQuery.empty()) {
+            std::string qChip = (gSet.globalSearch ? T("Весь GitHub: ", "All GitHub: ") : T("Фильтр: ", "Filter: ")) + gQuery;
+            qChip = fitText(qChip, 15, SW - tx - 70, 1);
+            Tex qt = getText(qChip, 15, pal.gold, 0, 1);
+            int qw = qt.w + 38;
+            if (SW - 28 - qw > tx + 36) {
+                drawBadgePill(qChip, SW - 28 - qw, HEADER_H + 8, 28, pal.goldSoftBg, pal.gold,
+                              gSet.globalSearch ? ICON_GLOBE : ICON_SEARCH, 15);
+            }
+        }
+    }
+
+    // 4. Scrollbar
+    int vh = vBot - vTop;
+    if (p.contentH > vh) {
+        uiFillRound(ren, SW - 14, vTop + 4, 6, vh - 8, 3, pal.pillBg);
+        int th = std::max(36, (vh - 8) * vh / p.contentH);
+        int mx = p.contentH - vh;
+        int ty = vTop + 4 + (int)((long long)(vh - 8 - th) * p.scroll / mx);
+        uiFillRound(ren, SW - 14, ty, 6, th, 3, pal.textMuted);
+    }
+
+    // 5. Bottom Control Bar with Switch Button Badges
+    int fy = SH - FOOTER_H;
+    uiFillRect(ren, 0, fy, SW, FOOTER_H, pal.footerBg);
+    uiFillRect(ren, 0, fy, SW, 1, pal.divider);
+
+    xHintRect = bHintRect = minusHintRect = zrHintRect = zlHintRect = yPillRect = {0, 0, 0, 0};
+
+    int hx = 28;
+    int cy = fy + FOOTER_H / 2;
+    auto addPrompt = [&](const std::string& key, const std::string& lbl, IconId ic, SDL_Rect* outRect = nullptr) {
+        int w = drawKeyPrompt(key, lbl, ic, hx, cy);
+        if (outRect) *outRect = {hx - 6, fy + 6, w + 12, FOOTER_H - 12};
+        hx += w + (mainPg ? 20 : 26);
+    };
+
+    if (mainPg) {
+        std::string sortName = gSort == 0 ? T("Дата", "Date") : (gSort == 1 ? T("Звёзды", "Stars") : T("Точность", "Match"));
+        addPrompt("-", T("Настройки", "Settings"), ICON_SETTINGS, &minusHintRect);
+        addPrompt("ZL", sortName, ICON_SORT, &zlHintRect);
+        int unread = countUnreadFavs();
+        std::string favLbl = T("Избранное", "Favorites") + (unread > 0 ? (" (" + std::to_string(unread) + ")") : "");
+        addPrompt("ZR", favLbl, unread > 0 ? ICON_HEART_FILL : ICON_HEART_LINE, &zrHintRect);
+        addPrompt("X", T("Поиск", "Search"), ICON_SEARCH, &xHintRect);
+        addPrompt("B", gQuery.empty() ? T("Обновить", "Refresh") : T("Сброс поиска", "Clear search"), ICON_REFRESH, &bHintRect);
+    } else {
+        addPrompt("A", T("Выбрать", "Select"), ICON_NONE);
+        addPrompt(p.favMode == 2 ? "B/ZR" : "B", T("Назад", "Back"), ICON_NONE, &bHintRect);
+        addPrompt("L/R", T("Страница", "Page"), ICON_NONE);
+        if (p.favMode == 1 && p.hasRepo) {
+            bool fv = isFavName(p.repo.name);
+            addPrompt("X", fv ? T("В избранном", "Favorited") : T("В избранное", "Favorite"),
+                      fv ? ICON_HEART_FILL : ICON_HEART_LINE, &xHintRect);
+        } else if (p.favMode == 2) {
+            addPrompt("X", T("Удалить из избранного", "Remove favorite"), ICON_HEART_FILL, &xHintRect);
+        }
+    }
+
+    // Prominent Y Action Pill on the Right
+    if (currentYAction(p)) {
+        std::string yLbl = mainPg ? T("Релизы", "Releases") : T("Релизы / Скачать", "Releases / Download");
+        Tex yt = getText(yLbl, 18, pal.textPrimary, 0, 1);
+        int pw = 26 + 8 + 20 + yt.w + 28;
+        yPillRect = {SW - 28 - pw, fy + (FOOTER_H - 40) / 2, pw, 40};
+        uiFillRound(ren, yPillRect.x, yPillRect.y, yPillRect.w, yPillRect.h, 20, pal.accentSoftBg);
+        uiStrokeRound(ren, yPillRect.x, yPillRect.y, yPillRect.w, yPillRect.h, 20, 1, pal.accent);
+
+        int px = yPillRect.x + 10;
+        Tex yk = getText("Y", 15, pal.keyText, 0, 1);
+        uiFillRound(ren, px, cy - 13, 26, 26, 13, pal.keyBg);
+        drawText("Y", 15, pal.keyText, px + (26 - yk.w) / 2, cy - yk.h / 2, 0, 1);
+        px += 34;
+        uiDrawIcon(ren, ICON_DOWNLOAD, px + 8, cy, 17, pal.accent);
+        px += 22;
+        drawText(yLbl, 18, pal.textPrimary, px, cy - yt.h / 2, 0, 1);
+    }
+
+    // 6. Toast Notification
+    if (SDL_GetTicks() < toastUntil && !toastText.empty()) {
+        Tex t = getText(toastText, 24, pal.textPrimary, 1020, 1);
+        int bw = t.w + 48, bh = t.h + 28;
+        int bx = (SW - bw) / 2, by = vBot - bh - 28;
+        uiFillRound(ren, bx, by, bw, bh, 14, {12, 16, 22, 238});
+        uiStrokeRound(ren, bx, by, bw, bh, 14, 2, pal.accent);
+        drawText(toastText, 24, pal.textPrimary, bx + 24, by + 14, 1020, 1);
+    }
+
+    SDL_RenderPresent(ren);
+}
+
+// ---------- Forward Declarations ----------
+
+static Page* buildRepoPage(bool forceRefresh = false);
+static Page* buildSettingsPage();
+static Page* buildAuthPage();
+static void openReleases(const Repo& repo);
+static void openReadme(const Repo& repo);
+
+// ---------- Favorites Operations ----------
 
 static void toggleFav(const Repo& r) {
     if (isFavName(r.name)) {
-        gFavs.erase(std::remove_if(gFavs.begin(), gFavs.end(), [&](const Repo& x) { return x.name == r.name; }), gFavs.end());
-        saveFavs(T("Удалено из избранного", "Removed from favorites"));
+        std::string k = lowerStr(r.name);
+        gFavs.erase(std::remove_if(gFavs.begin(), gFavs.end(), [&](const Repo& x) { return lowerStr(x.name) == k; }), gFavs.end());
+        saveSettings();
+        toast(T("Удалено из избранного", "Removed from favorites"));
     } else {
         Repo nr = r;
         nr.updated = minIso(nr.updated);
+        nr.seenUpdated = nr.updated;
+        nr.seenTag = nr.latestTag;
         gFavs.insert(gFavs.begin(), nr);
-        saveFavs(T("Добавлено в избранное", "Added to favorites"));
+        saveSettings();
+        toast(T("Добавлено в избранное", "Added to favorites"));
     }
-}
-
-// ---------- screens ----------
-static void doDownload(const Asset& a) {
-    DlCtx ctx = {a.name};
-    drawProgress(a.name, 0, 0);
-    std::string err;
-    if (downloadFile(a.url, a.name, err, &ctx)) toast(T("Готово: ", "Done: ") + joinPath(gSet.dir, a.name));
-    else toast(T("Ошибка: ", "Error: ") + err);
-}
-
-static void openRelease(const Release& rel, const Repo& repo) {
-    Page* p = new Page();
-    p->hasRepo = true; p->repo = repo; p->favMode = 1;
-    p->title = rel.tag + (rel.name.empty() || rel.name == rel.tag ? "" : " - " + rel.name);
-    addText(*p, T("Файлы (A или касание: скачать в ", "Files (A or tap: download to ") + gSet.dir + ")", 20, ACCENT, 10);
-    for (auto& as : rel.assets) {
-        Asset copy = as;
-        addButton(*p, as.name + "  (" + mb(as.size) + ")", T("Скачать", "Download"), [copy]() { doDownload(copy); });
-    }
-    if (rel.assets.empty()) addText(*p, T("Файлов в релизе нет", "No files in this release"), 20, WHITE, 10);
-    addText(*p, T("Что нового", "What's new") + "  (" + day(rel.date) + ")", 24, ACCENT, 10);
-    buildMarkdown(*p, rel.body.empty() ? T("Описание релиза отсутствует", "No release notes") : rel.body, "", nullptr);
-    pushPage(p);
-}
-
-static void openReleases(const Repo& repo) {
-    drawMessage(T("Загрузка релизов...", "Loading releases..."));
-    std::vector<Release> rels;
-    std::string err;
-    if (!loadReleases(repo.name, rels, err)) { toast(T("Ошибка загрузки релизов: ", "Failed to load releases: ") + err); return; }
-    if (rels.empty()) { toast(T("У проекта нет релизов", "This project has no releases")); return; }
-    Page* p = new Page();
-    p->hasRepo = true; p->repo = repo; p->favMode = 1;
-    p->title = T("Релизы: ", "Releases: ") + repo.name;
-    for (auto& r : rels) {
-        Release copy = r;
-        addButton(*p, r.tag + (r.name.empty() || r.name == r.tag ? "" : "   " + r.name), day(r.date), [copy, repo]() { openRelease(copy, repo); });
-        std::string info = T("Файлов: ", "Files: ") + std::to_string(r.assets.size());
-        std::string notes = cut(cleanMarkdown(r.body), 160);
-        if (!notes.empty()) info += "  |  " + notes;
-        addText(*p, info, 17, GRAY, 12);
-    }
-    pushPage(p);
-}
-
-static void openReadme(const Repo& repo) {
-    drawMessage(T("Загрузка README...", "Loading README..."));
-    Page* p = new Page();
-    p->title = repo.name;
-    p->hasRepo = true; p->repo = repo; p->favMode = 1;
-    Repo copy = repo;
-    p->yAction = [copy]() { openReleases(copy); };
-    std::string md, err;
-    if (httpGet("https://api.github.com/repos/" + repo.name + "/readme", md, err, "Accept: application/vnd.github.raw+json")) {
-        p->loader = std::make_shared<ImgLoader>();
-        buildMarkdown(*p, cut(md, 60000), repo.name, p->loader.get());
-        if (p->items.empty()) addText(*p, T("README пустой", "README is empty"), 22, WHITE, 10);
-        p->loader->start();
-    } else {
-        addText(*p, T("README не загружен: ", "README not loaded: ") + err, 22, WHITE, 10);
-        addText(*p, T("Нажми Y, чтобы открыть релизы проекта.", "Press Y to open this project's releases."), 20, ACCENT, 10);
-    }
-    pushPage(p);
-}
-
-struct RepoState {
-    int nextPage = 2;
-    bool more = true;
-    std::set<std::string> seen;
-};
-
-static void appendRepos(Page& p, const std::vector<Repo>& repos, RepoState& st) {
-    for (auto& r : repos) {
-        if (!st.seen.insert(r.name).second) continue;
-        Repo copy = r;
-        Item& b = addButton(p, r.name, fmtTime(r.updated), [copy]() { openReadme(copy); });
-        b.yAction = [copy]() { openReleases(copy); };
-        if (r.stars > 0) b.stars = r.stars;
-        if (!r.desc.empty()) addText(p, cut(r.desc, 200), 20, GRAY, 12);
-    }
-}
-
-static Page* buildRepoPage() {
-    drawMessage(T("Поиск на GitHub...", "Searching GitHub..."));
-    Page* p = new Page();
-    p->titleFn = []() {
-        std::string base = "Nintendo Switch";
-        if (!gQuery.empty()) base += " " + gQuery;
-        std::string sn = gSort == 0 ? T(" (по дате обновления)", " (by last update)")
-                       : (gSort == 1 ? T(" (по лучшему совпадению)", " (best match)") : T(" (по звёздам)", " (by stars)"));
-        return "GitHub: " + base + sn;
-    };
-    auto st = std::make_shared<RepoState>();
-    std::vector<Repo> repos;
-    std::string err;
-    if (!loadRepos(repos, err, 1)) {
-        st->more = false;
-        addText(*p, T("Не удалось загрузить список: ", "Failed to load list: ") + err + T("\nНажми B, чтобы повторить", "\nPress B to retry"), 22, WHITE, 10);
-    } else if (repos.size() < 50) {
-        st->more = false;
-    }
-    appendRepos(*p, repos, *st);
-    p->loadMore = [st](Page& pg) -> bool {
-        if (!st->more) { toast(T("Больше репозиториев нет", "No more repositories")); return false; }
-        drawMessage(T("Загрузка списка репозиториев...", "Loading more repositories..."));
-        std::vector<Repo> more;
-        std::string e;
-        if (!loadRepos(more, e, st->nextPage)) { toast(T("Ошибка загрузки: ", "Load error: ") + e); return false; }
-        st->nextPage++;
-        if (more.size() < 50 || st->nextPage > 20) st->more = false;
-        size_t before = pg.items.size();
-        appendRepos(pg, more, *st);
-        computeLayout(pg);
-        return pg.items.size() > before;
-    };
-    layoutPage(*p);
-    return p;
-}
-
-static void cycleSort() {
-    gSort = (gSort + 1) % 3;
-    drawMessage(T("Сортировка...", "Sorting..."));
-    Page* np = buildRepoPage();
-    delete stackPages[0];
-    stackPages[0] = np;
-}
-
-static std::function<void()> deferred;
-
-static void persist() {
-    if (saveSettings()) toast(T("Настройки сохранены", "Settings saved"));
-    else toast(T("Не удалось сохранить настройки", "Failed to save settings"));
-}
-
-static void replaceTop(Page* np) {
-    delete stackPages.back();
-    stackPages.back() = np;
-}
-
-static std::string parentPath(const std::string& path) {
-    std::string p = path;
-    while (p.size() > 6 && p.back() == '/') p.pop_back();
-    size_t i = p.find_last_of('/');
-    if (i == std::string::npos || i < 6) return "sdmc:/";
-    return p.substr(0, i);
-}
-
-// ---------- self update ----------
-static std::vector<int> parseVer(const std::string& v) {
-    std::vector<int> r;
-    std::string t = v;
-    if (!t.empty() && (t[0] == 'v' || t[0] == 'V')) t = t.substr(1);
-    int cur = 0;
-    bool has = false;
-    for (char c : t) {
-        if (c >= '0' && c <= '9') { cur = cur * 10 + (c - '0'); has = true; }
-        else if (c == '.') { r.push_back(cur); cur = 0; has = false; }
-        else break;
-    }
-    if (has) r.push_back(cur);
-    return r;
-}
-
-static bool isNewer(const std::string& a, const std::string& b) {
-    std::vector<int> x = parseVer(a), y = parseVer(b);
-    size_t n = std::max(x.size(), y.size());
-    for (size_t i = 0; i < n; i++) {
-        int xi = i < x.size() ? x[i] : 0, yi = i < y.size() ? y[i] : 0;
-        if (xi != yi) return xi > yi;
-    }
-    return false;
-}
-
-struct UpdInfo { std::string tag, url, body; };
-
-static bool fetchLatest(UpdInfo& u, std::string& err) {
-    std::string body;
-    if (!httpGet("https://api.github.com/repos/Ebush1yKoz/ghbrowser-nx/releases/latest", body, err)) return false;
-    json j = json::parse(body, nullptr, false);
-    if (j.is_discarded() || !j.is_object()) { err = "bad JSON"; return false; }
-    u.tag = S(j, "tag_name");
-    u.body = S(j, "body");
-    if (j.contains("assets") && j["assets"].is_array()) {
-        for (auto& a : j["assets"]) if (S(a, "name") == "ghbrowser.nro") u.url = S(a, "browser_download_url");
-    }
-    if (u.tag.empty()) { err = "no tag"; return false; }
-    return true;
-}
-
-static void installUpdate(const UpdInfo& u) {
-    const std::string target = "sdmc:/switch/ghbrowser.nro";
-    const std::string tmp = target + ".new";
-    DlCtx ctx = {"ghbrowser.nro"};
-    drawProgress("ghbrowser.nro", 0, 0);
-    std::string err;
-    mkdirs("sdmc:/switch");
-    if (!downloadToPath(u.url, tmp, err, &ctx)) { toast(T("Ошибка обновления: ", "Update failed: ") + err); return; }
-    bool ok = false;
-    FILE* f = fopen(tmp.c_str(), "rb");
-    if (f) {
-        char hdr[0x14] = {0};
-        size_t n = fread(hdr, 1, sizeof(hdr), f);
-        fclose(f);
-        ok = n == sizeof(hdr) && memcmp(hdr + 0x10, "NRO0", 4) == 0;
-    }
-    if (!ok) { remove(tmp.c_str()); toast(T("Скачанный файл повреждён", "Downloaded file is invalid")); return; }
-    remove(target.c_str());
-    if (rename(tmp.c_str(), target.c_str()) != 0) {
-        toast(T("Не удалось заменить файл. Новая версия сохранена: ", "Could not replace the file. New version saved as: ") + tmp);
-        return;
-    }
-    drawMessage(T("Обновлено до ", "Updated to ") + u.tag + T(". Перезапусти приложение.", ". Please restart the app."));
-    SDL_Delay(2500);
-    gQuitRequest = true;
-}
-
-static Page* buildUpdatePage(const UpdInfo& u) {
-    Page* p = new Page();
-    p->titleFn = []() { return T("Доступно обновление", "Update available"); };
-    addText(*p, T("Новая версия: ", "New version: ") + u.tag + "\n" + T("Текущая версия: ", "Current version: ") + "v" + APP_VERSION_STR, 24, WHITE, 14);
-    std::string notes = cut(cleanMarkdown(u.body), 600);
-    if (!notes.empty()) addText(*p, notes, 18, GRAY, 14);
-    addText(*p, T("Файл sdmc:/switch/ghbrowser.nro будет заменён, после чего приложение закроется.", "The file sdmc:/switch/ghbrowser.nro will be replaced and the app will close."), 18, ACCENT, 14);
-    addButton(*p, T("Обновить сейчас", "Update now"), "", [u]() { installUpdate(u); });
-    addButton(*p, T("Не сейчас", "Not now"), "", []() {
-        deferred = []() {
-            delete stackPages.back();
-            stackPages.pop_back();
-        };
-    });
-    layoutPage(*p);
-    return p;
-}
-
-static void checkUpdate(bool manual) {
-    drawMessage(T("Проверка обновлений...", "Checking for updates..."));
-    UpdInfo u;
-    std::string err;
-    if (!fetchLatest(u, err)) { if (manual) toast(T("Не удалось проверить обновления: ", "Update check failed: ") + err); return; }
-    if (!isNewer(u.tag, std::string("v") + APP_VERSION_STR)) { if (manual) toast(T("У вас последняя версия", "You have the latest version")); return; }
-    if (u.url.empty()) { if (manual) toast(T("В релизе нет файла ghbrowser.nro", "The release has no ghbrowser.nro")); return; }
-    pushPage(buildUpdatePage(u));
-}
-
-static Page* buildSettingsPage();
-
-static std::string trimQ(const std::string& q) {
-    size_t a = q.find_first_not_of(" \t\r\n");
-    if (a == std::string::npos) return "";
-    size_t b = q.find_last_not_of(" \t\r\n");
-    return q.substr(a, b - a + 1);
-}
-
-static void doSearch(const std::string& q) {
-    gQuery = q;
-    addHistory(q);
-    delete stackPages.back();
-    stackPages.pop_back();
-    replaceTop(buildRepoPage());
-    persist();
-}
-
-static Page* buildSearchPage(const std::string& query, bool focusSearch) {
-    (void)focusSearch;
-    Page* p = new Page();
-    p->titleFn = []() { return T("Поиск репозиториев", "Search repositories"); };
-    addText(*p, T("Запрос всегда начинается с «Nintendo Switch». Допиши справа, что искать.", "The query always starts with \"Nintendo Switch\". Type what to search for on the right."), 19, GRAY, 12);
-    Item& f = addButton(*p, "", "", [query]() {
-        deferred = [query]() {
-            std::string out;
-            if (askText(T("Что искать", "Search for"), query, out)) doSearch(trimQ(out));
-        };
-    });
-    f.field = true;
-    f.text = query;
-    if (!gHistory.empty()) {
-        addText(*p, T("История поиска", "Search history"), 20, ACCENT, 8);
-        for (auto& h : gHistory) {
-            std::string hq = h;
-            addButton(*p, hq, "", [hq]() { deferred = [hq]() { doSearch(hq); }; });
-        }
-    }
-    layoutPage(*p);
-    return p;
-}
-
-static Page* buildDirPage(const std::string& cur) {
-    Page* p = new Page();
-    p->title = T("Выбор папки: ", "Choose folder: ") + cur;
-    addButton(*p, T("[ Выбрать эту папку ]", "[ Select this folder ]"), "", [cur]() {
-        deferred = [cur]() {
-            gSet.dir = cur;
-            persist();
-            delete stackPages.back();
-            stackPages.pop_back();
-            replaceTop(buildSettingsPage());
-        };
-    });
-    if (cur != "sdmc:/") {
-        addButton(*p, T(".. (на уровень выше)", ".. (up one level)"), "", [cur]() {
-            std::string par = parentPath(cur);
-            deferred = [par]() { replaceTop(buildDirPage(par)); };
-        });
-    }
-    std::vector<std::string> names;
-    DIR* d = opendir(cur.c_str());
-    if (d) {
-        struct dirent* e;
-        while ((e = readdir(d)) != nullptr) {
-            std::string n = e->d_name;
-            if (n == "." || n == "..") continue;
-            if (e->d_type == DT_DIR) names.push_back(n);
-        }
-        closedir(d);
-    }
-    std::sort(names.begin(), names.end(), [](const std::string& a, const std::string& b) {
-        std::string x = a, y = b;
-        for (auto& c : x) c = (char)tolower((unsigned char)c);
-        for (auto& c : y) c = (char)tolower((unsigned char)c);
-        return x < y;
-    });
-    for (auto& n : names) {
-        std::string nx = joinPath(cur, n);
-        addButton(*p, n + "/", "", [nx]() { deferred = [nx]() { replaceTop(buildDirPage(nx)); }; });
-    }
-    if (names.empty()) addText(*p, T("(нет вложенных папок)", "(no subfolders)"), 20, GRAY, 10);
-    layoutPage(*p);
-    return p;
-}
-
-static Page* buildSettingsPage() {
-    Page* p = new Page();
-    p->titleFn = []() { return T("Настройки", "Settings"); };
-    addText(*p, T("Язык приложения", "Application language"), 20, ACCENT, 8);
-    addButton(*p, T("Язык: ", "Language: ") + std::string(gLang == 0 ? "Русский" : "English"), T("Изменить", "Change"), []() {
-        deferred = []() {
-            gLang = gLang == 0 ? 1 : 0;
-            persist();
-            replaceTop(buildSettingsPage());
-        };
-    });
-    addText(*p, T("Каталог для сохранения файлов", "Download directory"), 20, ACCENT, 8);
-    addButton(*p, gSet.dir, T("Изменить", "Change"), []() {
-        deferred = []() { pushPage(buildDirPage(gSet.dir)); };
-    });
-    addButton(*p, T("Проверить обновления", "Check for updates"), T("Проверить", "Check"), []() {
-        deferred = []() { checkUpdate(true); };
-    });
-    pushItem(*p, K_RULE);
-    {
-        Item& t = pushItem(*p, K_TEXT);
-        t.text = "GitHub browser for Nintendo Switch";
-        t.size = 28; t.bold = true; t.gap = 6;
-    }
-    addText(*p, std::string("v") + APP_VERSION_STR, 18, GRAY, 10);
-    addText(*p, T("Репозиторий на GitHub:", "GitHub repository:"), 18, GRAY, 2);
-    addText(*p, "https://github.com/Ebush1yKoz/ghbrowser-nx", 22, {110, 175, 255, 255}, 10);
-    p->bottomNote = T("Автор: ", "Author: ") + std::string("Max Jansen, ") + std::to_string(currentYear()) + ", email: jansen.max.dev@gmail.com";
-    layoutPage(*p);
-    return p;
-}
-
-static std::string urlEnc(const std::string& v) {
-    CURL* c = curl_easy_init();
-    char* e = c ? curl_easy_escape(c, v.c_str(), 0) : nullptr;
-    std::string r = e ? e : v;
-    if (e) curl_free(e);
-    if (c) curl_easy_cleanup(c);
-    return r;
-}
-
-static std::string lowerStr(std::string x) {
-    for (auto& c : x) c = (char)tolower((unsigned char)c);
-    return x;
 }
 
 static void refreshFavDates() {
+    if (gFavs.empty()) return;
     bool changed = false;
-    gFavFresh.clear();
+
+    // If logged in, use 1 GraphQL batch query or batched search to fetch BOTH pushed_at AND latestRelease!
     size_t i = 0;
     int req = 0;
-    while (i < gFavs.size() && req < 8) {
+    while (i < gFavs.size() && req < 6) {
         std::string q;
         size_t j = i;
         while (j < gFavs.size()) {
@@ -1745,29 +2072,76 @@ static void refreshFavDates() {
             q += part;
             j++;
         }
-        std::string body, err;
-        if (httpGet("https://api.github.com/search/repositories?q=" + urlEnc(q) + "&per_page=100", body, err)) {
-            json js = json::parse(body, nullptr, false);
-            if (!js.is_discarded() && js.contains("items") && js["items"].is_array()) {
-                for (auto& it : js["items"]) {
-                    std::string nm = lowerStr(S(it, "full_name"));
-                    for (auto& f : gFavs) {
-                        if (lowerStr(f.name) == nm) {
-                            std::string u = S(it, "pushed_at");
-                            if (!u.empty()) {
-                                std::string n16 = u.substr(0, 16), o16 = f.updated.substr(0, 16);
-                                if (n16 != o16) {
-                                    if (n16 > o16) gFavFresh.insert(lowerStr(f.name));
-                                    f.updated = minIso(u);
+
+        bool batchDone = false;
+        if (!gGithubToken.empty()) {
+            json payload;
+            payload["query"] =
+                "query($q:String!) { search(query:$q, type:REPOSITORY, first:50) {"
+                "  nodes { ... on Repository { nameWithOwner description pushedAt stargazerCount primaryLanguage { name } latestRelease { tagName } } }"
+                "} }";
+            payload["variables"] = {{"q", q}};
+            std::string resp, err;
+            if (httpPostJson("https://api.github.com/graphql", payload.dump(), resp, err, "", &pad)) {
+                json js = json::parse(resp, nullptr, false);
+                if (!js.is_discarded() && js.contains("data") && js["data"].is_object() &&
+                    js["data"].contains("search") && js["data"]["search"].contains("nodes")) {
+                    batchDone = true;
+                    for (const auto& it : js["data"]["search"]["nodes"]) {
+                        if (!it.is_object()) continue;
+                        std::string nm = lowerStr(jStr(it, "nameWithOwner"));
+                        for (auto& f : gFavs) {
+                            if (lowerStr(f.name) != nm) continue;
+                            std::string u = minIso(jStr(it, "pushedAt"));
+                            if (!u.empty() && u != f.updated) {
+                                if (f.seenUpdated.empty()) f.seenUpdated = f.updated;
+                                f.updated = u;
+                                changed = true;
+                            }
+                            if (it.contains("latestRelease") && it["latestRelease"].is_object()) {
+                                std::string tg = jStr(it["latestRelease"], "tagName");
+                                if (!tg.empty() && tg != f.latestTag) {
+                                    if (f.seenTag.empty()) f.seenTag = f.latestTag;
+                                    f.latestTag = tg;
                                     changed = true;
                                 }
                             }
-                            if (it.contains("stargazers_count") && it["stargazers_count"].is_number()) {
-                                int ns = it["stargazers_count"].get<int>();
-                                if (ns != f.stars) { f.stars = ns; changed = true; }
+                            if (it.contains("primaryLanguage") && it["primaryLanguage"].is_object()) {
+                                std::string lg = jStr(it["primaryLanguage"], "name");
+                                if (!lg.empty() && lg != f.lang) { f.lang = lg; changed = true; }
                             }
-                            std::string d = S(it, "description");
-                            if (d != f.desc) { f.desc = d; changed = true; }
+                            int ns = (it.contains("stargazerCount") && it["stargazerCount"].is_number()) ? it["stargazerCount"].get<int>() : f.stars;
+                            if (ns != f.stars) { f.stars = ns; changed = true; }
+                            std::string d = sanitizeUtf8(jStr(it, "description"));
+                            if (!d.empty() && d != f.desc) { f.desc = d; changed = true; }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!batchDone) {
+            std::string body, err;
+            if (httpGet("https://api.github.com/search/repositories?q=" + urlEncode(q) + "&per_page=100",
+                        body, err, "Accept: application/vnd.github+json", false, &pad)) {
+                json js = json::parse(body, nullptr, false);
+                if (!js.is_discarded() && js.contains("items") && js["items"].is_array()) {
+                    for (const auto& it : js["items"]) {
+                        std::string nm = lowerStr(jStr(it, "full_name"));
+                        for (auto& f : gFavs) {
+                            if (lowerStr(f.name) != nm) continue;
+                            std::string u = minIso(jStr(it, "pushed_at"));
+                            if (!u.empty() && u != f.updated) {
+                                if (f.seenUpdated.empty()) f.seenUpdated = f.updated;
+                                f.updated = u;
+                                changed = true;
+                            }
+                            std::string lg = jStr(it, "language");
+                            if (!lg.empty() && lg != f.lang) { f.lang = lg; changed = true; }
+                            int ns = (it.contains("stargazers_count") && it["stargazers_count"].is_number()) ? it["stargazers_count"].get<int>() : f.stars;
+                            if (ns != f.stars) { f.stars = ns; changed = true; }
+                            std::string d = sanitizeUtf8(jStr(it, "description"));
+                            if (!d.empty() && d != f.desc) { f.desc = d; changed = true; }
                         }
                     }
                 }
@@ -1785,81 +2159,1196 @@ static Page* buildFavPage() {
     p->titleFn = []() { return T("Избранное", "Favorites"); };
     std::vector<Repo> list = gFavs;
     std::stable_sort(list.begin(), list.end(), [](const Repo& a, const Repo& b) { return a.updated > b.updated; });
-    for (auto& r : list) {
+
+    for (const auto& r : list) {
         Repo copy = r;
-        Item& b = addButton(*p, r.name, fmtTime(r.updated), [copy]() { openReadme(copy); });
-        b.yAction = [copy]() { openReleases(copy); };
-        b.favName = r.name;
-        if (r.stars > 0) b.stars = r.stars;
-        b.mark = gFavFresh.count(lowerStr(r.name)) > 0;
-        if (!r.desc.empty()) addText(*p, cut(r.desc, 200), 20, GRAY, 12);
+        Item& card = pushItem(*p, K_REPO_CARD);
+        card.cardRepo = r;
+        card.favFresh = isFavUnread(r);
+        card.gap = 10;
+        card.action = [copy]() { openReadme(copy); };
+        card.yAction = [copy]() { openReleases(copy); };
     }
-    if (list.empty()) addText(*p, T("Список избранного пуст. Открой репозиторий и нажми X.", "Favorites are empty. Open a repository and press X."), 22, WHITE, 10);
+    if (list.empty()) {
+        addText(*p, T("Список избранного пока пуст.\nОткрой любой репозиторий и нажми X, чтобы сохранить его здесь.",
+                      "Favorites list is empty.\nOpen any repository and press X to save it here."),
+                22, curTheme().textSecondary, 12);
+    }
     layoutPage(*p);
     return p;
 }
 
 static void openFavorites() {
-    drawMessage(T("Обновление избранного...", "Updating favorites..."));
+    drawLoadingOverlay(T("Обновление избранного...", "Checking favorites for updates..."),
+                       T("Нажми B для отмены", "Press B to cancel"));
     refreshFavDates();
     pushPage(buildFavPage());
 }
 
-static void favAction(Page& p) {
+// ---------- Smart Release Installer (.zip / .nro / .ovl / files) ----------
+
+static bool performDownload(const Asset& a, const std::string& dstPath, std::string& err) {
+    size_t sl = dstPath.find_last_of('/');
+    if (sl != std::string::npos) ensureDirs(dstPath.substr(0, sl));
+    DlCtx ctx{T("Скачивание файла", "Downloading file"), a.name};
+    drawProgressScreen(ctx.title, a.name, 0.0, "0%");
+    return downloadToFile(a.url, dstPath, err, dlProgressCb, &ctx);
+}
+
+static void runZipExtraction(const std::string& zipPath, const ZipAnalysis& za,
+                             const std::string& targetDir, bool stripTop, bool deleteZipAfter,
+                             const Repo& repo, const Release& rel, const Asset& as) {
+    int count = 0;
+    std::string err;
+    Uint32 lastDraw = 0;
+    bool ok = extractZipArchive(zipPath, za, targetDir, stripTop, count, err,
+        [&](int cur, int total, const std::string& relPath) -> bool {
+            padUpdate(&pad);
+            if (padGetButtonsDown(&pad) & HidNpadButton_B) return false;
+            Uint32 now = SDL_GetTicks();
+            if (now - lastDraw >= 60 || cur == total) {
+                lastDraw = now;
+                char st[96];
+                snprintf(st, sizeof(st), "%d / %d", cur, total);
+                drawProgressScreen(T("Распаковка архива", "Extracting archive"), relPath,
+                                   total > 0 ? (double)cur / total : 1.0, st);
+            }
+            return true;
+        });
+
+    if (deleteZipAfter) remove(zipPath.c_str());
+
+    if (ok) {
+        recordInstalled(repo, rel.tag, as.name, targetDir);
+        toast(T("Установлено файлов: ", "Installed files: ") + std::to_string(count) + " -> " + targetDir, 4500);
+        deferred = []() {
+            if (stackPages.size() > 1) { delete stackPages.back(); stackPages.pop_back(); }
+        };
+    } else {
+        toast(T("Ошибка распаковки: ", "Extraction failed: ") + err, 4500);
+    }
+}
+
+static void openZipInstallPage(const std::string& zipPath, const ZipAnalysis& za,
+                               const Repo& repo, const Release& rel, const Asset& as) {
+    const Palette& pal = curTheme();
+    Page* p = new Page();
+    p->title = T("Установка пакета: ", "Install package: ") + as.name;
+
+    addText(*p, (gLang == 0 ? za.summaryRu : za.summaryEn) + "  •  " +
+                T("Файлов: ", "Files: ") + std::to_string(za.entries.size()) + "  •  " +
+                fmtSize(za.totalUncompBytes),
+            21, pal.accent, 14, true);
+
+    // Option 1: Smart recommended installation
+    std::string recDir = za.recommendedDir;
+    bool stripTop = za.stripTopFolder;
+    Item& b1 = addButton(*p,
+        T("Умная установка в ", "Smart install to ") + recDir + (stripTop ? T(" (без внешней папки)", " (unwrapped)") : ""),
+        T("Рекомендуется", "Recommended"),
+        [zipPath, za, recDir, stripTop, repo, rel, as]() {
+            runZipExtraction(zipPath, za, recDir, stripTop, true, repo, rel, as);
+        }, ICON_CHECK);
+    b1.primaryBtn = true;
+
+    // Option 2: Extract to subfolder in download directory
+    std::string subDir = joinPath(gSet.dir, stripExt(as.name));
+    if (subDir != recDir) {
+        addButton(*p, T("Распаковать в папку ", "Extract to folder ") + subDir, T("Распаковать", "Extract"),
+            [zipPath, za, subDir, repo, rel, as]() {
+                runZipExtraction(zipPath, za, subDir, false, true, repo, rel, as);
+            }, ICON_FOLDER);
+    }
+
+    // Option 3: Keep raw .zip in gSet.dir without extracting
+    std::string keepPath = joinPath(gSet.dir, as.name);
+    addButton(*p, T("Сохранить только архив .zip в ", "Keep .zip archive only in ") + keepPath, T("Оставить .zip", "Keep .zip"),
+        [zipPath, keepPath, repo, rel, as]() {
+            ensureDirs(gSet.dir);
+            if (zipPath != keepPath) {
+                remove(keepPath.c_str());
+                rename(zipPath.c_str(), keepPath.c_str());
+            }
+            recordInstalled(repo, rel.tag, as.name, keepPath);
+            toast(T("Сохранено: ", "Saved: ") + keepPath);
+            deferred = []() {
+                if (stackPages.size() > 1) { delete stackPages.back(); stackPages.pop_back(); }
+            };
+        }, ICON_ZIP);
+
+    pushItem(*p, K_RULE);
+    addText(*p, T("Содержимое архива (предпросмотр):", "Archive contents (preview):"), 19, pal.textSecondary, 8, true);
+
+    size_t shown = std::min<size_t>(za.entries.size(), 120);
+    for (size_t i = 0; i < shown; i++) {
+        const auto& e = za.entries[i];
+        addText(*p, "• " + e.path + "  (" + fmtSize(e.uncompSize) + ")", 16, pal.textMuted, 4);
+    }
+    if (za.entries.size() > shown) {
+        addText(*p, "... +" + std::to_string(za.entries.size() - shown) + T(" файлов", " more files"), 16, pal.textMuted, 8);
+    }
+    pushPage(p);
+}
+
+static void handleAssetClick(const Asset& as, const Repo& repo, const Release& rel) {
+    const Palette& pal = curTheme();
+
+    if (endsWithCI(as.name, ".zip")) {
+        ensureDirs("sdmc:/switch/ghbrowser");
+        std::string tmpZip = "sdmc:/switch/ghbrowser/_pkg_download.zip";
+        std::string err;
+        if (!performDownload(as, tmpZip, err)) {
+            toast(T("Ошибка скачивания: ", "Download error: ") + err);
+            return;
+        }
+        ZipAnalysis za;
+        if (!inspectZipForSwitch(tmpZip, repoShortOf(repo.name), stripExt(as.name), gSet.dir, za, err)) {
+            // Fallback: move as plain file if zip inspection fails
+            std::string dst = joinPath(gSet.dir, as.name);
+            ensureDirs(gSet.dir);
+            remove(dst.c_str());
+            rename(tmpZip.c_str(), dst.c_str());
+            recordInstalled(repo, rel.tag, as.name, dst);
+            toast(T("Скачано (без распаковки): ", "Downloaded (raw): ") + dst);
+            return;
+        }
+        openZipInstallPage(tmpZip, za, repo, rel, as);
+        return;
+    }
+
+    if (endsWithCI(as.name, ".nro")) {
+        std::string stem = stripExt(as.name);
+        std::string appDirPath = "sdmc:/switch/" + stem + "/" + as.name;
+        std::string directPath = joinPath(gSet.dir, as.name);
+        if (appDirPath != directPath) {
+            Page* p = new Page();
+            p->title = T("Установка приложения: ", "Install Homebrew: ") + as.name;
+            addText(*p, T("Куда установить файл приложения (.nro)?", "Where would you like to install this .nro app?"),
+                    21, pal.textPrimary, 14, true);
+
+            Item& b1 = addButton(*p, "sdmc:/switch/" + stem + "/" + as.name, T("Стандарт hbmenu", "Recommended"),
+                [as, appDirPath, repo, rel]() {
+                    std::string err;
+                    if (performDownload(as, appDirPath, err)) {
+                        recordInstalled(repo, rel.tag, as.name, appDirPath);
+                        toast(T("Приложение установлено: ", "App installed: ") + appDirPath);
+                        deferred = []() { if (stackPages.size() > 1) { delete stackPages.back(); stackPages.pop_back(); } };
+                    } else toast(T("Ошибка: ", "Error: ") + err);
+                }, ICON_CHECK);
+            b1.primaryBtn = true;
+
+            addButton(*p, directPath, T("Папка загрузок", "Downloads dir"),
+                [as, directPath, repo, rel]() {
+                    std::string err;
+                    if (performDownload(as, directPath, err)) {
+                        recordInstalled(repo, rel.tag, as.name, directPath);
+                        toast(T("Готово: ", "Saved: ") + directPath);
+                        deferred = []() { if (stackPages.size() > 1) { delete stackPages.back(); stackPages.pop_back(); } };
+                    } else toast(T("Ошибка: ", "Error: ") + err);
+                }, ICON_DOWNLOAD);
+
+            pushPage(p);
+            return;
+        }
+    }
+
+    if (endsWithCI(as.name, ".ovl")) {
+        std::string ovlPath = "sdmc:/switch/.overlays/" + as.name;
+        std::string directPath = joinPath(gSet.dir, as.name);
+        if (ovlPath != directPath) {
+            Page* p = new Page();
+            p->title = T("Установка оверлея: ", "Install Overlay: ") + as.name;
+            Item& b1 = addButton(*p, ovlPath, T("Папка оверлеев Tesla", "Tesla Overlays"),
+                [as, ovlPath, repo, rel]() {
+                    std::string err;
+                    if (performDownload(as, ovlPath, err)) {
+                        recordInstalled(repo, rel.tag, as.name, ovlPath);
+                        toast(T("Оверлей установлен: ", "Overlay installed: ") + ovlPath);
+                        deferred = []() { if (stackPages.size() > 1) { delete stackPages.back(); stackPages.pop_back(); } };
+                    } else toast(T("Ошибка: ", "Error: ") + err);
+                }, ICON_CHECK);
+            b1.primaryBtn = true;
+
+            addButton(*p, directPath, T("Папка загрузок", "Downloads dir"),
+                [as, directPath, repo, rel]() {
+                    std::string err;
+                    if (performDownload(as, directPath, err)) {
+                        recordInstalled(repo, rel.tag, as.name, directPath);
+                        toast(T("Готово: ", "Saved: ") + directPath);
+                        deferred = []() { if (stackPages.size() > 1) { delete stackPages.back(); stackPages.pop_back(); } };
+                    } else toast(T("Ошибка: ", "Error: ") + err);
+                }, ICON_DOWNLOAD);
+
+            pushPage(p);
+            return;
+        }
+    }
+
+    // Standard direct file download
+    std::string dst = joinPath(gSet.dir, as.name);
+    std::string err;
+    if (performDownload(as, dst, err)) {
+        recordInstalled(repo, rel.tag, as.name, dst);
+        toast(T("Готово: ", "Saved: ") + dst);
+    } else {
+        toast(T("Ошибка: ", "Error: ") + err);
+    }
+}
+
+// ---------- Repository, Readme & Releases Screens ----------
+
+static void openReleaseDetail(const Release& rel, const Repo& repo) {
+    const Palette& pal = curTheme();
+    Page* p = new Page();
+    p->hasRepo = true; p->repo = repo; p->favMode = 1;
+    p->title = rel.tag + (rel.name.empty() || rel.name == rel.tag ? "" : " — " + rel.name);
+
+    const InstalledInfo* inst = findInstalled(repo.name);
+    if (inst && inst->tag == rel.tag) {
+        addText(*p, T("✓ Эта версия уже установлена на консоли: ", "✓ This version is installed: ") + inst->path,
+                19, pal.green, 10, true);
+    }
+
+    addText(*p, T("Файлы релиза (умная установка .zip / .nro / .ovl):", "Release assets (smart .zip / .nro / .ovl installer):"),
+            20, pal.accent, 10, true);
+
+    for (const auto& as : rel.assets) {
+        Asset ac = as;
+        IconId ic = endsWithCI(as.name, ".zip") ? ICON_ZIP
+                  : (endsWithCI(as.name, ".nro") || endsWithCI(as.name, ".ovl") ? ICON_CHECK : ICON_DOWNLOAD);
+        std::string actionLbl = endsWithCI(as.name, ".zip") ? T("Скачать и установить", "Download & Install")
+                              : (endsWithCI(as.name, ".nro") || endsWithCI(as.name, ".ovl") ? T("Установить", "Install")
+                                                                                            : T("Скачать", "Download"));
+        addButton(*p, as.name + "  (" + fmtSize(as.size) + ")", actionLbl,
+                  [ac, repo, rel]() { handleAssetClick(ac, repo, rel); }, ic);
+    }
+    if (rel.assets.empty()) {
+        addText(*p, T("Прикреплённых бинарных файлов в этом релизе нет.", "No binary files attached to this release."),
+                19, pal.textSecondary, 12);
+    }
+
+    pushItem(*p, K_RULE);
+    addText(*p, T("Описание изменений", "Release notes") + "  (" + dayPart(rel.date) + ")", 23, pal.accent, 10, true);
+    p->loader = std::make_shared<ImgLoader>();
+    buildMarkdown(*p, rel.body.empty() ? T("Описание релиза отсутствует.", "No release notes provided.") : rel.body,
+                  repo.name, repo.defaultBranch, p->loader.get());
+    p->loader->start();
+    pushPage(p);
+}
+
+static void openReleasesWithList(const Repo& repo, const std::vector<Release>& rels) {
+    if (rels.empty()) {
+        toast(T("У этого проекта пока нет релизов", "This project has no releases yet"));
+        return;
+    }
+    markFavSeen(repo.name, rels[0].tag);
+
+    const Palette& pal = curTheme();
+    Page* p = new Page();
+    p->hasRepo = true; p->repo = repo; p->favMode = 1;
+    p->title = T("Релизы: ", "Releases: ") + repo.name;
+
+    const InstalledInfo* inst = findInstalled(repo.name);
+    for (size_t idx = 0; idx < rels.size(); idx++) {
+        const auto& r = rels[idx];
+        Release copy = r;
+        std::string title = r.tag + (r.name.empty() || r.name == r.tag ? "" : "  •  " + r.name);
+        if (r.prerelease) title += T(" [Pre-release]", " [Pre-release]");
+
+        std::string right = dayPart(r.date) + "  (" + std::to_string(r.assets.size()) + ")";
+        if (inst && inst->tag == r.tag) right = T("✓ Установлено  •  ", "✓ Installed  •  ") + right;
+
+        Item& btn = addButton(*p, title, right, [copy, repo]() { openReleaseDetail(copy, repo); },
+                              (inst && inst->tag == r.tag) ? ICON_CHECK : ICON_TAG);
+        if (idx == 0) btn.primaryBtn = true;
+
+        std::string notes = cutUtf8(cleanMarkdownPreview(r.body), 175);
+        if (!notes.empty()) addText(*p, notes, 17, pal.textSecondary, 12);
+    }
+    pushPage(p);
+}
+
+static void openReleases(const Repo& repo) {
+    drawLoadingOverlay(T("Загрузка списка релизов...", "Loading releases..."), repo.name);
+    std::vector<Release> rels;
+    std::string err;
+    if (!loadReleases(repo.name, rels, err)) {
+        if (err != "cancelled") toast(T("Ошибка загрузки релизов: ", "Failed to load releases: ") + err);
+        return;
+    }
+    openReleasesWithList(repo, rels);
+}
+
+static void openReadme(const Repo& repoIn) {
+    drawLoadingOverlay(T("Открытие репозитория...", "Opening repository..."), repoIn.name);
+    Repo repo = repoIn;
+
+    // Fetch releases into cache when authenticated or high quota so Header Card shows exact latest release & asset count!
+    std::vector<Release> cachedRels;
+    bool relsLoaded = false;
+    if (!gGithubToken.empty() || gRateRemaining > 25) {
+        std::string rErr;
+        if (loadReleases(repo.name, cachedRels, rErr, true)) {
+            relsLoaded = true;
+            repo.releaseCount = (int)cachedRels.size();
+            if (!cachedRels.empty()) repo.latestTag = cachedRels[0].tag;
+        }
+    }
+    markFavSeen(repo.name, repo.latestTag);
+
+    const Palette& pal = curTheme();
+    Page* p = new Page();
+    p->title = repo.name;
+    p->hasRepo = true;
+    p->repo = repo;
+    p->favMode = 1;
+    p->yAction = [repo]() { openReleases(repo); };
+
+    // 1. Repository Info Header Card
+    Item& hdr = pushItem(*p, K_REPO_HEADER);
+    hdr.cardRepo = repo;
+    hdr.gap = 12;
+
+    // 2. Quick Action Buttons right above README
+    if (relsLoaded) {
+        if (!cachedRels.empty()) {
+            const Release& latest = cachedRels[0];
+            std::string btnLbl = T("Релизы и файлы — последний: ", "Releases & downloads — latest: ") + latest.tag;
+            std::string rightLbl = T("Файлов: ", "Files: ") + std::to_string(latest.assets.size());
+            Item& rb = addButton(*p, btnLbl, rightLbl,
+                [repo, cachedRels]() { openReleasesWithList(repo, cachedRels); }, ICON_DOWNLOAD);
+            rb.primaryBtn = true;
+        } else {
+            addText(*p, T("У этого репозитория нет опубликованных релизов.", "This repository has no published releases."),
+                    18, pal.textMuted, 10);
+        }
+    } else {
+        Item& rb = addButton(*p,
+            !repo.latestTag.empty() ? (T("Открыть релизы проекта (", "Open project releases (") + repo.latestTag + ")")
+                                    : T("Открыть релизы и скачать файлы", "Open releases & download files"),
+            "Y", [repo]() { openReleases(repo); }, ICON_DOWNLOAD);
+        rb.primaryBtn = true;
+    }
+
+    pushItem(*p, K_RULE);
+
+    // 3. README Markdown + Parallel Multi-Threaded Image Loader
+    std::string md, err;
+    if (httpGet("https://api.github.com/repos/" + repo.name + "/readme", md, err,
+                "Accept: application/vnd.github.raw+json", true, &pad)) {
+        p->loader = std::make_shared<ImgLoader>();
+        buildMarkdown(*p, cutUtf8(md, 75000), repo.name, repo.defaultBranch, p->loader.get());
+        if (p->items.size() <= 3) addText(*p, T("README пуст.", "README is empty."), 20, pal.textSecondary, 10);
+        p->loader->start();
+    } else if (err != "cancelled") {
+        addText(*p, T("README не загружен: ", "README not available: ") + err, 20, pal.textSecondary, 10);
+        if (err.find("Rate Limit") != std::string::npos && gGithubToken.empty()) {
+            addButton(*p, T("Войти в GitHub по QR-коду (снять лимит до 5000/ч)", "Sign in to GitHub via QR (unlock 5,000 req/hr)"),
+                      T("Войти", "Sign in"), []() { deferred = []() { pushPage(buildAuthPage()); }; }, ICON_USER);
+        }
+    }
+
+    pushPage(p);
+}
+
+// ---------- Main Feed Page ----------
+
+struct FeedState {
+    int nextRestPage = 2;
+    std::string gqlCursor;
+    bool usingGql = false;
+    bool more = true;
+    std::set<std::string> seen;
+};
+
+static void appendRepoCards(Page& p, const std::vector<Repo>& repos, FeedState& st) {
+    for (const auto& r : repos) {
+        if (!st.seen.insert(lowerStr(r.name)).second) continue;
+        Repo copy = r;
+        Item& card = pushItem(p, K_REPO_CARD);
+        card.cardRepo = r;
+        card.gap = 10;
+        card.action = [copy]() { openReadme(copy); };
+        card.yAction = [copy]() { openReleases(copy); };
+    }
+}
+
+static Page* buildRepoPage(bool forceRefresh) {
+    drawLoadingOverlay(T("Загрузка проектов с GitHub...", "Loading GitHub projects..."),
+                       gSet.globalSearch && !gQuery.empty() ? gQuery : categoryLabel(gCategory));
+
+    const Palette& pal = curTheme();
+    Page* p = new Page();
+    p->showTabs = true;
+    p->titleFn = []() {
+        if (gSet.globalSearch && !gQuery.empty()) return "GitHub: " + gQuery;
+        return std::string("GH Browser");
+    };
+
+    auto st = std::make_shared<FeedState>();
+    std::vector<Repo> repos;
+    std::string err;
+
+    if (!gGithubToken.empty() && loadReposGraphQL(repos, st->gqlCursor, st->more, forceRefresh, err)) {
+        st->usingGql = true;
+    } else {
+        st->usingGql = false;
+        err.clear();
+        if (!loadReposRest(repos, 1, forceRefresh, err)) {
+            st->more = false;
+            addText(*p, T("Не удалось загрузить список проектов: ", "Failed to load repositories: ") + err,
+                    22, pal.red, 12, true);
+            if (err.find("Rate Limit") != std::string::npos && gGithubToken.empty()) {
+                addText(*p, T("Без входа в аккаунт GitHub ограничивает поиск до 10 запросов в минуту и 60 в час.",
+                              "Without signing in, GitHub limits search to 10 req/min and API to 60 req/hr."),
+                        19, pal.textSecondary, 14);
+                Item& ab = addButton(*p, T("Войти в GitHub по QR-коду с телефона (5000 запросов/час)",
+                                           "Sign in to GitHub via Phone QR Code (5,000 req/hr)"),
+                                     T("Войти", "Sign in"),
+                                     []() { deferred = []() { pushPage(buildAuthPage()); }; }, ICON_USER);
+                ab.primaryBtn = true;
+            }
+            addButton(*p, T("Повторить загрузку", "Retry"), "B",
+                      []() { deferred = []() { replaceTop(buildRepoPage(true)); }; }, ICON_REFRESH);
+        } else if (repos.size() < 50) {
+            st->more = false;
+        }
+    }
+
+    appendRepoCards(*p, repos, *st);
+    if (repos.empty() && err.empty()) {
+        addText(*p, T("По этому запросу ничего не найдено.", "No repositories matched your query."),
+                21, pal.textSecondary, 12);
+    }
+
+    p->loadMore = [st](Page& pg) -> bool {
+        if (!st->more) {
+            toast(T("Больше репозиториев по запросу нет", "No more repositories"));
+            return false;
+        }
+        drawLoadingOverlay(T("Подгрузка следующих проектов...", "Loading more repositories..."),
+                           T("Нажми B для отмены", "Press B to cancel"));
+        std::vector<Repo> more;
+        std::string e;
+        if (st->usingGql) {
+            if (!loadReposGraphQL(more, st->gqlCursor, st->more, false, e)) {
+                if (e != "cancelled") toast(T("Ошибка подгрузки: ", "Load error: ") + e);
+                return false;
+            }
+        } else {
+            if (!loadReposRest(more, st->nextRestPage, false, e)) {
+                if (e != "cancelled") toast(T("Ошибка подгрузки: ", "Load error: ") + e);
+                return false;
+            }
+            st->nextRestPage++;
+            if (more.size() < 50 || st->nextRestPage > 20) st->more = false;
+        }
+        size_t before = pg.items.size();
+        appendRepoCards(pg, more, *st);
+        computeLayout(pg);
+        return pg.items.size() > before;
+    };
+
+    layoutPage(*p);
+    return p;
+}
+
+static void switchCategory(int newCat) {
+    newCat = (newCat + NUM_CATEGORIES) % NUM_CATEGORIES;
+    if (newCat == gCategory && (!gSet.globalSearch || gQuery.empty())) return;
+    gCategory = newCat;
+    if (gSet.globalSearch) gSet.globalSearch = false;
+    Page* np = buildRepoPage(false);
+    delete stackPages[0];
+    stackPages[0] = np;
+}
+
+static void cycleSort() {
+    gSort = (gSort + 1) % 3;
+    Page* np = buildRepoPage(false);
+    delete stackPages[0];
+    stackPages[0] = np;
+}
+
+// ---------- Search Page ----------
+
+static void executeSearch(const std::string& q) {
+    gQuery = q;
+    if (!q.empty()) addHistory(q);
+    saveSettings();
+    while (stackPages.size() > 1) {
+        delete stackPages.back();
+        stackPages.pop_back();
+    }
+    replaceTop(buildRepoPage(false));
+}
+
+static Page* buildSearchPage(const std::string& query) {
+    const Palette& pal = curTheme();
+    Page* p = new Page();
+    p->titleFn = []() { return T("Поиск проектов", "Search repositories"); };
+
+    addText(*p, T("Режим области поиска", "Search scope"), 19, pal.accent, 6, true);
+    addButton(*p,
+        gSet.globalSearch
+            ? T("Область: Весь GitHub (любые авторы и проекты)", "Scope: Entire GitHub (any project or author)")
+            : T("Область: Проекты Nintendo Switch (", "Scope: Nintendo Switch projects (") + categoryLabel(gCategory) + ")",
+        T("Переключить", "Toggle"),
+        [query]() {
+            deferred = [query]() {
+                gSet.globalSearch = !gSet.globalSearch;
+                saveSettings();
+                replaceTop(buildSearchPage(query));
+            };
+        }, gSet.globalSearch ? ICON_GLOBE : ICON_SEARCH);
+
+    addText(*p, T("Поисковый запрос", "Search query"), 19, pal.accent, 6, true);
+    Item& f = addButton(*p, "", "", [query]() {
+        deferred = [query]() {
+            std::string out;
+            if (askText(T("Введите поисковый запрос", "Enter search query"), query, out, 120))
+                executeSearch(trimStr(out));
+        };
+    });
+    f.field = true;
+    f.text = query;
+
+    if (!gQuery.empty()) {
+        addButton(*p, T("Сбросить текущий фильтр («", "Clear active filter (\"") + gQuery + T("»)", "\")"),
+                  T("Сбросить", "Clear"),
+                  []() { deferred = []() { executeSearch(""); }; }, ICON_REFRESH);
+    }
+
+    if (!gHistory.empty()) {
+        pushItem(*p, K_RULE);
+        addText(*p, T("История поиска", "Recent searches"), 19, pal.accent, 8, true);
+        for (const auto& h : gHistory) {
+            std::string hq = h;
+            addButton(*p, hq, T("Найти", "Search"), [hq]() { deferred = [hq]() { executeSearch(hq); }; }, ICON_SEARCH);
+        }
+        addButton(*p, T("Очистить историю поиска", "Clear search history"), "",
+            [query]() {
+                deferred = [query]() {
+                    gHistory.clear();
+                    saveSettings();
+                    replaceTop(buildSearchPage(query));
+                };
+            });
+    }
+
+    layoutPage(*p);
+    return p;
+}
+
+// ---------- Self-Update (`argv[0]` aware) ----------
+
+struct UpdInfo { std::string tag, url, body; };
+
+static bool fetchLatestSelfRelease(UpdInfo& u, std::string& err) {
+    std::string body;
+    if (!httpGet("https://api.github.com/repos/Ebush1yKoz/ghbrowser-nx/releases/latest", body, err,
+                 "Accept: application/vnd.github+json", false, &pad)) return false;
+    json j = json::parse(body, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) { err = "bad JSON"; return false; }
+    u.tag = jStr(j, "tag_name");
+    u.body = jStr(j, "body");
+    if (j.contains("assets") && j["assets"].is_array()) {
+        for (const auto& a : j["assets"]) {
+            if (jStr(a, "name") == "ghbrowser.nro") u.url = jStr(a, "browser_download_url");
+        }
+    }
+    if (u.tag.empty()) { err = "no tag"; return false; }
+    return true;
+}
+
+static void installSelfUpdate(const UpdInfo& u) {
+    const std::string target = gSelfNroPath;
+    const std::string tmp = target + ".new";
+    size_t sl = target.find_last_of('/');
+    if (sl != std::string::npos) ensureDirs(target.substr(0, sl));
+
+    DlCtx ctx{T("Обновление GH Browser", "Updating GH Browser"), "ghbrowser.nro (" + u.tag + ")"};
+    drawProgressScreen(ctx.title, ctx.name, 0.0, "0%");
+    std::string err;
+    if (!downloadToFile(u.url, tmp, err, dlProgressCb, &ctx)) {
+        toast(T("Ошибка обновления: ", "Update failed: ") + err);
+        return;
+    }
+
+    bool validNro = false;
+    FILE* f = fopen(tmp.c_str(), "rb");
+    if (f) {
+        char hdr[0x14] = {0};
+        size_t n = fread(hdr, 1, sizeof(hdr), f);
+        fclose(f);
+        validNro = (n == sizeof(hdr) && std::memcmp(hdr + 0x10, "NRO0", 4) == 0);
+    }
+    if (!validNro) {
+        remove(tmp.c_str());
+        toast(T("Скачанный файл повреждён", "Downloaded NRO file is invalid"));
+        return;
+    }
+
+    remove(target.c_str());
+    if (rename(tmp.c_str(), target.c_str()) != 0) {
+        toast(T("Не удалось заменить файл. Сохранено как: ", "Could not replace file. Saved as: ") + tmp);
+        return;
+    }
+    drawLoadingOverlay(T("Обновлено до ", "Updated to ") + u.tag,
+                       T("Приложение сейчас закроется — запусти его снова.", "Closing app — please relaunch from Homebrew Menu."));
+    SDL_Delay(2400);
+    gQuitRequest = true;
+}
+
+static Page* buildUpdatePage(const UpdInfo& u) {
+    const Palette& pal = curTheme();
+    Page* p = new Page();
+    p->titleFn = []() { return T("Доступно обновление GH Browser", "GH Browser Update Available"); };
+    addText(*p, T("Новая версия: ", "New version: ") + u.tag + "   •   " +
+                T("Текущая: v", "Current: v") + APP_VERSION_STR, 24, pal.green, 12, true);
+
+    std::string notes = cutUtf8(cleanMarkdownPreview(u.body), 650);
+    if (!notes.empty()) addText(*p, notes, 19, pal.textPrimary, 14);
+
+    addText(*p, T("Будет обновлён файл: ", "Target file: ") + gSelfNroPath, 17, pal.textSecondary, 16);
+
+    Item& b1 = addButton(*p, T("Обновить сейчас", "Update now"), u.tag, [u]() { installSelfUpdate(u); }, ICON_DOWNLOAD);
+    b1.primaryBtn = true;
+    addButton(*p, T("Позже", "Not now"), "", []() {
+        deferred = []() {
+            if (stackPages.size() > 1) { delete stackPages.back(); stackPages.pop_back(); }
+        };
+    });
+    layoutPage(*p);
+    return p;
+}
+
+static void checkSelfUpdate(bool manual) {
+    if (manual) drawLoadingOverlay(T("Проверка обновлений...", "Checking for updates..."));
+    UpdInfo u;
+    std::string err;
+    if (!fetchLatestSelfRelease(u, err)) {
+        if (manual && err != "cancelled") toast(T("Не удалось проверить обновления: ", "Update check failed: ") + err);
+        return;
+    }
+    if (!isNewerVer(u.tag, std::string("v") + APP_VERSION_STR)) {
+        if (manual) toast(T("Установлена самая свежая версия (v", "You are on the latest version (v") + APP_VERSION_STR + ")");
+        return;
+    }
+    if (u.url.empty()) {
+        if (manual) toast(T("В релизе пока нет файла ghbrowser.nro", "ghbrowser.nro asset missing in release"));
+        return;
+    }
+    pushPage(buildUpdatePage(u));
+}
+
+// ---------- Interactive QR Code Authentication Modals & Page ----------
+
+static void applyVerifiedToken(const std::string& token, const std::string& user) {
+    gGithubToken = trimStr(token);
+    gGithubUser = user;
+    gTokenInvalid = false;
+    clearApiCache();
+    gGqlCache.clear();
+    saveSettings();
+    toast(T("Вход выполнен: @", "Signed in as @") + user + T(" (лимит 5000/ч)", " (5,000 req/hr)"), 4200);
+}
+
+static void runWifiQrLoginModal() {
+    WifiLoginServer srv;
+    std::string url, err;
+    if (!srv.start(gLang, url, err)) {
+        toast(err);
+        return;
+    }
+    int qrPx = 0;
+    SDL_Texture* qrTex = createQrTexture(ren, url, 290, qrPx);
+    if (!qrTex) {
+        srv.stop();
+        toast(T("Не удалось сгенерировать QR-код", "Failed to generate QR code"));
+        return;
+    }
+
+    const Palette& pal = curTheme();
+    std::string statusMsg = T("Ожидание сканирования QR-кода...", "Waiting for phone connection...");
+    SDL_Color statusCol = pal.accent;
+
+    while (appletMainLoop() && !gQuitRequest) {
+        padUpdate(&pad);
+        if (padGetButtonsDown(&pad) & HidNpadButton_B) break;
+        SDL_Event e;
+        bool cancelTap = false;
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_QUIT) { gQuitRequest = true; break; }
+            if (e.type == SDL_FINGERUP && e.tfinger.y * SH > SH - 80) cancelTap = true;
+        }
+        if (cancelTap) break;
+
+        std::string candToken;
+        if (srv.poll(candToken)) {
+            statusMsg = T("Проверка токена на GitHub...", "Verifying token with GitHub...");
+            SDL_SetRenderDrawColor(ren, pal.bg.r, pal.bg.g, pal.bg.b, 255);
+            SDL_RenderClear(ren);
+            drawLoadingOverlay(statusMsg);
+
+            std::string user, vErr;
+            if (verifyGithubToken(candToken, user, vErr, &pad)) {
+                srv.sendAuthResultToClient(true, user);
+                srv.stop();
+                SDL_DestroyTexture(qrTex);
+                applyVerifiedToken(candToken, user);
+                return;
+            } else {
+                srv.sendAuthResultToClient(false, vErr);
+                statusMsg = T("Ошибка токена: ", "Invalid token: ") + vErr;
+                statusCol = pal.red;
+            }
+        }
+
+        SDL_SetRenderDrawColor(ren, pal.bg.r, pal.bg.g, pal.bg.b, 255);
+        SDL_RenderClear(ren);
+
+        int cw = 1040, ch = 520;
+        int cx = (SW - cw) / 2, cy = (SH - ch) / 2;
+        uiFillRound(ren, cx, cy, cw, ch, 18, pal.cardBg);
+        uiStrokeRound(ren, cx, cy, cw, ch, 18, 2, pal.cardBorder);
+
+        // QR Code on left
+        int qx = cx + 46, qy = cy + (ch - qrPx) / 2;
+        uiFillRound(ren, qx - 12, qy - 12, qrPx + 24, qrPx + 24, 14, {255, 255, 255, 255});
+        SDL_Rect qDst = {qx, qy, qrPx, qrPx};
+        SDL_RenderCopy(ren, qrTex, nullptr, &qDst);
+
+        // Instructions on right
+        int rx = qx + qrPx + 48, rw = cx + cw - 40 - rx, ry = cy + 44;
+        ry += drawText(T("Вход в GitHub по QR-коду (Wi-Fi)", "Sign in to GitHub via QR Code (Wi-Fi)"),
+                       27, pal.textPrimary, rx, ry, rw, 1) + 18;
+        ry += drawText(T("1. Убедись, что телефон и Switch подключены к одной Wi-Fi сети, и наведи камеру телефона на QR-код слева.",
+                         "1. Connect your phone to the same Wi-Fi as your Switch and scan the QR code on the left."),
+                       20, pal.textSecondary, rx, ry, rw) + 14;
+        ry += drawText(T("2. На открывшейся странице нажми кнопку создания токена GitHub (без галочек прав!) и отправь его на консоль в 1 касание.",
+                         "2. On the mobile page, tap the button to create a read-only GitHub token and beam it straight to your console."),
+                       20, pal.textSecondary, rx, ry, rw) + 22;
+
+        uiFillRound(ren, rx, ry, rw, 44, 10, pal.pillBg);
+        drawText(url, 20, pal.accent, rx + 16, ry + 10, 0, 1);
+        ry += 64;
+
+        drawText(statusMsg, 20, statusCol, rx, ry, rw, 1);
+        drawKeyPrompt("B", T("Отмена / Назад", "Cancel / Back"), ICON_NONE, rx, cy + ch - 38);
+
+        SDL_RenderPresent(ren);
+        if (!gHasVsync) SDL_Delay(16);
+    }
+
+    srv.stop();
+    SDL_DestroyTexture(qrTex);
+}
+
+static void runDeviceFlowQrModal(const std::string& clientId) {
+    drawLoadingOverlay(T("Запрос кода устройства у GitHub...", "Requesting device code from GitHub..."),
+                       T("Нажми B для отмены", "Press B to cancel"));
+    DeviceFlowState st;
+    std::string err;
+    if (!startGithubDeviceFlow(clientId, st, err, &pad)) {
+        if (err != "cancelled") toast(T("Ошибка Device Flow: ", "Device Flow error: ") + err, 4500);
+        return;
+    }
+
+    std::string qrUrl = !st.verificationUriComplete.empty() ? st.verificationUriComplete : st.verificationUri;
+    int qrPx = 0;
+    SDL_Texture* qrTex = createQrTexture(ren, qrUrl, 280, qrPx);
+    if (!qrTex) {
+        toast(T("Не удалось создать QR-код", "Failed to generate QR code"));
+        return;
+    }
+
+    const Palette& pal = curTheme();
+    Uint32 startTick = SDL_GetTicks();
+    Uint32 nextPoll = startTick + (Uint32)(st.intervalSec * 1000);
+    std::string statusMsg = T("Ожидание подтверждения в браузере...", "Waiting for authorization on phone/PC...");
+
+    while (appletMainLoop() && !gQuitRequest) {
+        padUpdate(&pad);
+        if (padGetButtonsDown(&pad) & HidNpadButton_B) break;
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_QUIT) { gQuitRequest = true; break; }
+        }
+
+        Uint32 now = SDL_GetTicks();
+        if ((int)((now - startTick) / 1000) >= st.expiresInSec) {
+            toast(T("Время кода истекло, попробуй снова", "Device code expired, please try again"));
+            break;
+        }
+        if (now >= nextPoll) {
+            std::string tok, pErr;
+            int pr = pollGithubDeviceFlow(clientId, st, tok, pErr);
+            if (pr == 1) {
+                std::string user, vErr;
+                if (verifyGithubToken(tok, user, vErr, &pad)) {
+                    SDL_DestroyTexture(qrTex);
+                    applyVerifiedToken(tok, user);
+                    return;
+                }
+            } else if (pr < 0) {
+                toast(T("Ошибка авторизации: ", "Authorization failed: ") + pErr);
+                break;
+            }
+            nextPoll = SDL_GetTicks() + (Uint32)(st.intervalSec * 1000);
+        }
+
+        SDL_SetRenderDrawColor(ren, pal.bg.r, pal.bg.g, pal.bg.b, 255);
+        SDL_RenderClear(ren);
+
+        int cw = 1040, ch = 520;
+        int cx = (SW - cw) / 2, cy = (SH - ch) / 2;
+        uiFillRound(ren, cx, cy, cw, ch, 18, pal.cardBg);
+        uiStrokeRound(ren, cx, cy, cw, ch, 18, 2, pal.cardBorder);
+
+        int qx = cx + 46, qy = cy + (ch - qrPx) / 2;
+        uiFillRound(ren, qx - 12, qy - 12, qrPx + 24, qrPx + 24, 14, {255, 255, 255, 255});
+        SDL_Rect qDst = {qx, qy, qrPx, qrPx};
+        SDL_RenderCopy(ren, qrTex, nullptr, &qDst);
+
+        int rx = qx + qrPx + 48, rw = cx + cw - 40 - rx, ry = cy + 44;
+        ry += drawText("GitHub Device Flow", 28, pal.textPrimary, rx, ry, rw, 1) + 16;
+        ry += drawText(T("Отсканируй QR-код или открой ", "Scan the QR code or visit ") + st.verificationUri +
+                       T(" и введи этот одноразовый код:", " and enter this code:"),
+                       20, pal.textSecondary, rx, ry, rw) + 22;
+
+        Tex ct = getText(st.userCode, 44, pal.gold, 0, 1);
+        uiFillRound(ren, rx, ry, ct.w + 48, ct.h + 24, 14, pal.pillBg);
+        uiStrokeRound(ren, rx, ry, ct.w + 48, ct.h + 24, 14, 2, pal.gold);
+        drawText(st.userCode, 44, pal.gold, rx + 24, ry + 12, 0, 1);
+        ry += ct.h + 48;
+
+        drawText(statusMsg, 20, pal.accent, rx, ry, rw, 1);
+        drawKeyPrompt("B", T("Отмена", "Cancel"), ICON_NONE, rx, cy + ch - 38);
+
+        SDL_RenderPresent(ren);
+        if (!gHasVsync) SDL_Delay(16);
+    }
+
+    SDL_DestroyTexture(qrTex);
+}
+
+static Page* buildAuthPage() {
+    const Palette& pal = curTheme();
+    Page* p = new Page();
+    p->titleFn = []() { return T("Аккаунт GitHub и лимиты API", "GitHub Account & API Limits"); };
+
+    if (!gGithubToken.empty()) {
+        std::string who = !gGithubUser.empty() ? ("@" + gGithubUser) : T("Токен активен", "Token active");
+        addText(*p, T("✓ Вы авторизованы: ", "✓ Signed in: ") + who, 23, pal.green, 8, true);
+        if (gTokenInvalid) {
+            addText(*p, T("Внимание: сохранённый токен отклонён GitHub (HTTP 401). Обновите вход.",
+                          "Warning: saved token was rejected by GitHub (HTTP 401). Please sign in again."),
+                    19, pal.red, 10, true);
+        }
+    } else {
+        addText(*p, T("Статус: Гостевой режим (без токена — 60 запросов/час, поиск 10/мин)",
+                      "Status: Guest mode (unauthenticated — 60 req/hr, search 10/min)"),
+                21, pal.gold, 8, true);
+    }
+
+    addText(*p, T("Текущий остаток лимита API: ", "Remaining API quota: ") + rateLimitText(gLang) +
+                T("\nС аккаунтом GitHub лимит вырастает до 5000 запросов/час, а в списке проектов сразу видны теги свежих релизов!",
+                  "\nSigning in unlocks 5,000 req/hr and displays live release tags right on repository cards!"),
+            18, pal.textSecondary, 16);
+
+    Item& qrBtn = addButton(*p,
+        T("Войти с телефона по QR-коду (Wi-Fi мост)", "Sign in with Phone via QR Code (Wi-Fi Bridge)"),
+        T("Рекомендуется", "Recommended"),
+        []() {
+            deferred = []() {
+                runWifiQrLoginModal();
+                replaceTop(buildAuthPage());
+            };
+        }, ICON_USER);
+    qrBtn.primaryBtn = true;
+
+    addButton(*p,
+        T("Вход через GitHub Device Flow (github.com/login/device)", "Sign in via GitHub Device Flow (github.com/login/device)"),
+        gOauthClientId.empty() ? T("Нужен Client ID", "Set Client ID") : "QR",
+        []() {
+            deferred = []() {
+                if (gOauthClientId.empty()) {
+                    std::string cid;
+                    if (askText(T("GitHub OAuth App Client ID (Ov23... / Iv1...)", "Enter GitHub OAuth Client ID"), "", cid, 80)) {
+                        cid = trimStr(cid);
+                        if (!cid.empty()) {
+                            gOauthClientId = cid;
+                            saveSettings();
+                        }
+                    }
+                }
+                if (!gOauthClientId.empty()) {
+                    runDeviceFlowQrModal(gOauthClientId);
+                    replaceTop(buildAuthPage());
+                }
+            };
+        }, ICON_GLOBE);
+
+    addButton(*p,
+        T("Ввести токен вручную (ghp_... / github_pat_...)", "Enter Personal Access Token manually"),
+        T("Клавиатура", "Keyboard"),
+        []() {
+            deferred = []() {
+                std::string tok;
+                if (askText(T("Вставьте GitHub Personal Access Token", "Enter GitHub Personal Access Token"), gGithubToken, tok, 200)) {
+                    tok = trimStr(tok);
+                    if (!tok.empty()) {
+                        drawLoadingOverlay(T("Проверка токена на GitHub...", "Verifying token..."));
+                        std::string user, err;
+                        if (verifyGithubToken(tok, user, err, &pad)) {
+                            applyVerifiedToken(tok, user);
+                        } else if (err != "cancelled") {
+                            toast(T("Неверный токен: ", "Token check failed: ") + err, 4500);
+                        }
+                        replaceTop(buildAuthPage());
+                    }
+                }
+            };
+        }, ICON_SETTINGS);
+
+    if (!gOauthClientId.empty()) {
+        addButton(*p, T("Изменить OAuth Client ID: ", "Change OAuth Client ID: ") + gOauthClientId,
+                  T("Изменить", "Edit"),
+                  []() {
+                      deferred = []() {
+                          std::string cid;
+                          if (askText("OAuth Client ID", gOauthClientId, cid, 80)) {
+                              gOauthClientId = trimStr(cid);
+                              saveSettings();
+                              replaceTop(buildAuthPage());
+                          }
+                      };
+                  });
+    }
+
+    if (!gGithubToken.empty()) {
+        pushItem(*p, K_RULE);
+        addButton(*p, T("Выйти из аккаунта GitHub (удалить токен)", "Sign out of GitHub (clear token)"),
+                  T("Выйти", "Sign out"),
+                  []() {
+                      deferred = []() {
+                          gGithubToken.clear();
+                          gGithubUser.clear();
+                          gTokenInvalid = false;
+                          gRateLimit = gRateRemaining = -1;
+                          clearApiCache();
+                          gGqlCache.clear();
+                          saveSettings();
+                          toast(T("Вы вышли из аккаунта", "Signed out"));
+                          replaceTop(buildAuthPage());
+                      };
+                  });
+    }
+
+    layoutPage(*p);
+    return p;
+}
+
+// ---------- Directory Picker & Settings Screens ----------
+
+static Page* buildDirPage(const std::string& cur) {
+    const Palette& pal = curTheme();
+    Page* p = new Page();
+    p->title = T("Выбор папки: ", "Choose folder: ") + cur;
+
+    Item& sel = addButton(*p, T("Выбрать эту папку: ", "Use this folder: ") + cur, T("Применить", "Select"),
+        [cur]() {
+            deferred = [cur]() {
+                gSet.dir = cur;
+                saveSettings();
+                toast(T("Папка загрузок: ", "Download folder: ") + cur);
+                delete stackPages.back();
+                stackPages.pop_back();
+                replaceTop(buildSettingsPage());
+            };
+        }, ICON_CHECK);
+    sel.primaryBtn = true;
+
+    if (cur != "sdmc:/") {
+        addButton(*p, T(".. (на уровень выше)", ".. (up one level)"), "",
+            [cur]() {
+                std::string par = parentPath(cur);
+                deferred = [par]() { replaceTop(buildDirPage(par)); };
+            }, ICON_FOLDER);
+    }
+
+    std::vector<std::string> names;
+    DIR* d = opendir(cur.c_str());
+    if (d) {
+        struct dirent* e;
+        while ((e = readdir(d)) != nullptr) {
+            std::string n = e->d_name;
+            if (n == "." || n == "..") continue;
+            if (e->d_type == DT_DIR) names.push_back(n);
+        }
+        closedir(d);
+    }
+    std::sort(names.begin(), names.end(), [](const std::string& a, const std::string& b) {
+        return lowerStr(a) < lowerStr(b);
+    });
+    for (const auto& n : names) {
+        std::string nx = joinPath(cur, n);
+        addButton(*p, n + "/", "", [nx]() { deferred = [nx]() { replaceTop(buildDirPage(nx)); }; }, ICON_FOLDER);
+    }
+    if (names.empty()) addText(*p, T("(вложенных папок нет)", "(no subfolders)"), 19, pal.textMuted, 10);
+    layoutPage(*p);
+    return p;
+}
+
+static Page* buildSettingsPage() {
+    const Palette& pal = curTheme();
+    Page* p = new Page();
+    p->titleFn = []() { return T("Настройки", "Settings"); };
+
+    // 1. GitHub Account & QR Login
+    addText(*p, T("Аккаунт GitHub (снятие лимитов API)", "GitHub Account (5,000 req/hr API quota)"), 19, pal.accent, 6, true);
+    std::string accTitle = !gGithubToken.empty()
+        ? (T("Аккаунт: ", "Account: ") + (!gGithubUser.empty() ? ("@" + gGithubUser) : std::string("Token")) +
+           "  •  " + T("Лимит: ", "Quota: ") + rateLimitText(gLang))
+        : T("Войти в GitHub по QR-коду с телефона / токену", "Sign in to GitHub via Phone QR Code / Token");
+    Item& authBtn = addButton(*p, accTitle, !gGithubToken.empty() ? T("Управление", "Manage") : T("Войти (QR)", "Sign in (QR)"),
+        []() { deferred = []() { pushPage(buildAuthPage()); }; }, ICON_USER);
+    if (gGithubToken.empty()) authBtn.primaryBtn = true;
+
+    // 2. Theme Switcher (GitHub Dark <-> Switch Horizon Dark)
+    addText(*p, T("Оформление и язык", "Appearance & Language"), 19, pal.accent, 6, true);
+    std::string themeName = (gThemeId == THEME_GITHUB_DARK) ? "GitHub Dark" : "Switch Horizon Dark";
+    addButton(*p, T("Тема интерфейса: ", "UI Theme: ") + themeName, T("Сменить", "Switch"),
+        []() {
+            deferred = []() {
+                gThemeId = (gThemeId == THEME_GITHUB_DARK) ? THEME_SWITCH_DARK : THEME_GITHUB_DARK;
+                clearTexCache();
+                saveSettings();
+                replaceTop(buildSettingsPage());
+            };
+        }, ICON_SETTINGS);
+
+    addButton(*p, T("Язык интерфейса: ", "Language: ") + std::string(gLang == 0 ? "Русский" : "English"),
+              T("Сменить", "Switch"),
+        []() {
+            deferred = []() {
+                gLang = (gLang == 0) ? 1 : 0;
+                saveSettings();
+                replaceTop(buildSettingsPage());
+            };
+        }, ICON_GLOBE);
+
+    // 3. Downloads & Updates
+    addText(*p, T("Файлы и обновления", "Storage & Updates"), 19, pal.accent, 6, true);
+    addButton(*p, T("Папка загрузок по умолчанию: ", "Default download folder: ") + gSet.dir,
+              T("Выбрать", "Browse"),
+              []() { deferred = []() { pushPage(buildDirPage(gSet.dir)); }; }, ICON_FOLDER);
+
+    addButton(*p, T("Проверить обновления GH Browser", "Check for GH Browser updates"),
+              std::string("v") + APP_VERSION_STR,
+              []() { deferred = []() { checkSelfUpdate(true); }; }, ICON_REFRESH);
+
+    pushItem(*p, K_RULE);
+    addText(*p, "GitHub Browser for Nintendo Switch  •  v" APP_VERSION_STR, 22, pal.textPrimary, 6, true);
+    addText(*p, "https://github.com/Ebush1yKoz/ghbrowser-nx", 19, pal.accent, 8);
+    p->bottomNote = T("Автор: ", "Author: ") + std::string("Max Jansen, ") + std::to_string(currentYear()) +
+                    "  •  jansen.max.dev@gmail.com";
+    layoutPage(*p);
+    return p;
+}
+
+// ---------- Favorites Removal & Touch Dispatch ----------
+
+static void handleFavKeyAction(Page& p) {
     if (p.favMode == 1 && p.hasRepo) {
         toggleFav(p.repo);
-    } else if (p.favMode == 2 && p.focus >= 0 && p.focus < (int)p.items.size() && !p.items[p.focus].favName.empty()) {
-        std::string nm = p.items[p.focus].favName;
+    } else if (p.favMode == 2 && p.focus >= 0 && p.focus < (int)p.items.size() && p.items[p.focus].kind == K_REPO_CARD) {
+        std::string nm = p.items[p.focus].cardRepo.name;
         int ord = 0;
-        for (int i = 0; i < p.focus; i++) if (p.items[i].kind == K_BUTTON) ord++;
+        for (int i = 0; i < p.focus; i++) if (isFocusable(p.items[i])) ord++;
         int sc = p.scroll;
-        gFavs.erase(std::remove_if(gFavs.begin(), gFavs.end(), [&](const Repo& x) { return x.name == nm; }), gFavs.end());
-        saveFavs(T("Убрано из избранного", "Removed from favorites"));
+        std::string k = lowerStr(nm);
+        gFavs.erase(std::remove_if(gFavs.begin(), gFavs.end(), [&](const Repo& x) { return lowerStr(x.name) == k; }), gFavs.end());
+        saveSettings();
+        toast(T("Удалено из избранного", "Removed from favorites"));
+
         Page* np = buildFavPage();
         np->scroll = sc;
         clampScroll(*np);
-        int k = 0, last = -1;
+        int idx = 0, last = -1;
         for (int i = 0; i < (int)np->items.size(); i++) {
-            if (np->items[i].kind != K_BUTTON) continue;
+            if (!isFocusable(np->items[i])) continue;
             last = i;
-            if (k == ord) { np->focus = i; break; }
-            k++;
+            if (idx == ord) { np->focus = i; break; }
+            idx++;
         }
-        if (np->focus < 0 || k < ord) np->focus = last;
+        if (np->focus < 0 || idx < ord) np->focus = last;
         if (np->focus >= 0) ensureVisible(*np);
         replaceTop(np);
     }
 }
 
+static bool hitRect(const SDL_Rect& r, int x, int y) {
+    return r.w > 0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
+
 static void tapAt(Page& p, int x, int y) {
-    if (xHint.w > 0 && x >= xHint.x && x < xHint.x + xHint.w && y >= xHint.y && y < xHint.y + xHint.h) {
-        if (stackPages.size() == 1) deferred = []() { pushPage(buildSearchPage(gQuery, false)); };
-        else if (p.favMode) deferred = []() { favAction(*stackPages.back()); };
+    if (hitRect(exitBtnRect, x, y)) { gQuitRequest = true; return; }
+    if (stackPages.size() == 1 && hitRect(authChipRect, x, y)) {
+        deferred = []() { pushPage(buildAuthPage()); };
         return;
     }
-    if (zlHint.w > 0 && stackPages.size() == 1 && x >= zlHint.x && x < zlHint.x + zlHint.w && y >= zlHint.y && y < zlHint.y + zlHint.h) {
+    if (p.showTabs) {
+        for (int c = 0; c < (int)tabRects.size(); c++) {
+            if (hitRect(tabRects[c], x, y)) {
+                deferred = [c]() { switchCategory(c); };
+                return;
+            }
+        }
+    }
+    if (hitRect(xHintRect, x, y)) {
+        if (stackPages.size() == 1) deferred = []() { pushPage(buildSearchPage(gQuery)); };
+        else if (p.favMode) deferred = []() { handleFavKeyAction(*stackPages.back()); };
+        return;
+    }
+    if (hitRect(bHintRect, x, y)) {
+        if (stackPages.size() > 1) {
+            deferred = []() { delete stackPages.back(); stackPages.pop_back(); };
+        } else {
+            deferred = []() {
+                if (!gQuery.empty()) { gQuery.clear(); gSet.globalSearch = false; saveSettings(); replaceTop(buildRepoPage(false)); }
+                else { clearApiCache(); replaceTop(buildRepoPage(true)); }
+            };
+        }
+        return;
+    }
+    if (stackPages.size() == 1 && hitRect(zlHintRect, x, y)) {
         deferred = []() { cycleSort(); };
         return;
     }
-    if (zrHint.w > 0 && stackPages.size() == 1 && x >= zrHint.x && x < zrHint.x + zrHint.w && y >= zrHint.y && y < zrHint.y + zrHint.h) {
+    if (stackPages.size() == 1 && hitRect(zrHintRect, x, y)) {
         deferred = []() { openFavorites(); };
         return;
     }
-    if (minusHint.w > 0 && stackPages.size() == 1 && x >= minusHint.x && x < minusHint.x + minusHint.w && y >= minusHint.y && y < minusHint.y + minusHint.h) {
+    if (stackPages.size() == 1 && hitRect(minusHintRect, x, y)) {
         deferred = []() { pushPage(buildSettingsPage()); };
         return;
     }
-    if (yPill.w > 0 && x >= yPill.x && x < yPill.x + yPill.w && y >= yPill.y && y < yPill.y + yPill.h) {
+    if (hitRect(yPillRect, x, y)) {
         auto act = currentYAction(p);
         if (act) act();
         return;
     }
-    if (y < VIEW_TOP || y >= VIEW_BOT || x > 1228) return;
+
+    int vTop = viewTop(p), vBot = viewBot();
+    if (y < vTop || y >= vBot || x > SW - 24) return;
     for (size_t i = 0; i < p.items.size(); i++) {
         Item& it = p.items[i];
-        if (it.kind != K_BUTTON) continue;
-        int iy = VIEW_TOP + it.y - p.scroll;
-        if (y >= iy && y < iy + BTN_H) {
+        if (!isFocusable(it)) continue;
+        int iy = vTop + it.y - p.scroll;
+        int ih = it.h - it.gap;
+        if (y >= iy && y < iy + ih) {
             p.focus = (int)i;
             if (it.action) it.action();
             return;
@@ -1867,48 +3356,57 @@ static void tapAt(Page& p, int x, int y) {
     }
 }
 
+// ---------- Main Application Lifecycle ----------
+
 static int runApp() {
-    logLine("start");
+    logLine("start v" APP_VERSION_STR);
     socketInitializeDefault();
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    logLine("net ok");
     plInitialize(PlServiceType_User);
     timeOk = R_SUCCEEDED(timeInitialize());
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&pad);
-    logLine("pl/pad ok");
+
     gLang = 1;
     if (R_SUCCEEDED(setInitialize())) {
         u64 code = 0;
         if (R_SUCCEEDED(setGetSystemLanguage(&code))) {
             char lb[9] = {0};
-            memcpy(lb, &code, 8);
-            if (strncmp(lb, "ru", 2) == 0) gLang = 0;
+            std::memcpy(lb, &code, 8);
+            if (std::strncmp(lb, "ru", 2) == 0) gLang = 0;
         }
         setExit();
     }
     loadSettings();
-    logLine("settings ok");
 
     if (SDL_Init(SDL_INIT_VIDEO) != 0) { logLine("SDL_Init failed"); return 1; }
-    logLine("sdl ok");
     TTF_Init();
     win = SDL_CreateWindow("GH Browser", 0, 0, SW, SH, 0);
     if (!win) { logLine("window failed"); return 1; }
-    ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
+
+    ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (ren) {
+        gHasVsync = true;
+        logLine("renderer accelerated+vsync ok");
+    } else {
+        ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
+        gHasVsync = false;
+        logLine("renderer software fallback ok");
+    }
     if (!ren) { logLine("renderer failed"); return 1; }
-    logLine("renderer ok");
+
     SDL_RenderSetLogicalSize(ren, SW, SH);
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-    Result frc = plGetSharedFontByType(&fontData, PlSharedFontType_Standard);
-    if (R_FAILED(frc)) logLine("font failed");
-    IMG_Init(IMG_INIT_PNG | IMG_INIT_JPG);
-    logLine("font/img ok");
+    if (R_FAILED(plGetSharedFontByType(&fontData, PlSharedFontType_Standard)))
+        logLine("shared font failed");
+    int imgFlags = IMG_INIT_PNG | IMG_INIT_JPG;
+#ifdef IMG_INIT_WEBP
+    imgFlags |= IMG_INIT_WEBP;
+#endif
+    IMG_Init(imgFlags);
 
-    stackPages.push_back(buildRepoPage());
-    logLine("first page ok");
-    checkUpdate(false);
-    logLine("update check ok");
+    stackPages.push_back(buildRepoPage(false));
+    checkSelfUpdate(false);
 
     bool running = true;
     bool touching = false, dragged = false, sbDrag = false;
@@ -1919,8 +3417,9 @@ static int runApp() {
     bool overFired = false;
     Uint32 lastFrame = SDL_GetTicks(), lastMoveT = 0;
     Page* lastPg = nullptr;
-    const u64 LM = HidNpadButton_Left | HidNpadButton_StickLLeft | HidNpadButton_L;
-    const u64 RM = HidNpadButton_Right | HidNpadButton_StickLRight | HidNpadButton_R;
+
+    const u64 DPAD_LEFT  = HidNpadButton_Left | HidNpadButton_StickLLeft;
+    const u64 DPAD_RIGHT = HidNpadButton_Right | HidNpadButton_StickLRight;
 
     while (running && !gQuitRequest && appletMainLoop()) {
         if (deferred) {
@@ -1934,46 +3433,60 @@ static int runApp() {
         u64 held = padGetButtons(&pad);
         Page& p = *stackPages.back();
         Uint32 now = SDL_GetTicks();
+        bool mainPg = (stackPages.size() == 1);
 
         if (down & HidNpadButton_Plus) running = false;
-        if ((down & HidNpadButton_B) && stackPages.size() > 1) {
+
+        if ((down & HidNpadButton_B) && !mainPg) {
             delete stackPages.back();
             stackPages.pop_back();
             continue;
         }
-        if ((down & HidNpadButton_ZL) && p.favMode == 2 && stackPages.size() > 1) {
+        if ((down & HidNpadButton_ZR) && p.favMode == 2 && !mainPg) {
             delete stackPages.back();
             stackPages.pop_back();
             continue;
         }
-        if ((down & HidNpadButton_ZL) && stackPages.size() == 1) {
+
+        // L / R switch Category Tabs on Main Screen, and Page Up/Down on subpages
+        if (mainPg && p.showTabs) {
+            if (down & HidNpadButton_L) { switchCategory(gCategory - 1); vel = 0; continue; }
+            if (down & HidNpadButton_R) { switchCategory(gCategory + 1); vel = 0; continue; }
+        }
+
+        if ((down & HidNpadButton_ZL) && mainPg) {
             cycleSort();
             vel = 0;
             continue;
         }
-        if ((down & HidNpadButton_ZR) && stackPages.size() == 1) {
+        if ((down & HidNpadButton_ZR) && mainPg) {
             openFavorites();
             continue;
         }
-        if ((down & HidNpadButton_X) && stackPages.size() > 1 && p.favMode) {
-            favAction(p);
+        if ((down & HidNpadButton_X) && !mainPg && p.favMode) {
+            handleFavKeyAction(p);
             continue;
         }
-        if ((down & HidNpadButton_B) && stackPages.size() == 1) {
-            drawMessage(T("Обновление списка...", "Refreshing list..."));
-            gQuery.clear();
-            Page* np = buildRepoPage();
-            delete stackPages[0];
-            stackPages[0] = np;
+        if ((down & HidNpadButton_B) && mainPg) {
+            if (!gQuery.empty()) {
+                gQuery.clear();
+                gSet.globalSearch = false;
+                saveSettings();
+                replaceTop(buildRepoPage(false));
+                toast(T("Поисковый фильтр сброшен", "Search filter cleared"), 2200);
+            } else {
+                clearApiCache();
+                replaceTop(buildRepoPage(true));
+            }
             vel = 0;
             continue;
         }
-        if ((down & HidNpadButton_Minus) && stackPages.size() == 1) {
+        if ((down & HidNpadButton_Minus) && mainPg) {
             pushPage(buildSettingsPage());
             continue;
         }
-        if ((down & HidNpadButton_X) && stackPages.size() == 1) {
-            pushPage(buildSearchPage(gQuery, false));
+        if ((down & HidNpadButton_X) && mainPg) {
+            pushPage(buildSearchPage(gQuery));
             continue;
         }
         if (down & HidNpadButton_Y) {
@@ -1981,27 +3494,38 @@ static int runApp() {
             if (act) { act(); continue; }
         }
 
+        // Vertical D-Pad / Left Stick navigation
         int dir = 0;
         if (down & HidNpadButton_AnyUp) { dir = -1; holdStart = lastRep = now; }
         else if (down & HidNpadButton_AnyDown) { dir = 1; holdStart = lastRep = now; }
-        else if ((held & HidNpadButton_AnyUp) && now - holdStart > 350 && now - lastRep > 90) { dir = -1; lastRep = now; }
-        else if ((held & HidNpadButton_AnyDown) && now - holdStart > 350 && now - lastRep > 90) { dir = 1; lastRep = now; }
+        else if ((held & HidNpadButton_AnyUp) && now - holdStart > 330 && now - lastRep > 80) { dir = -1; lastRep = now; }
+        else if ((held & HidNpadButton_AnyDown) && now - holdStart > 330 && now - lastRep > 80) { dir = 1; lastRep = now; }
         if (dir) moveFocus(p, dir);
 
+        // Page Up / Page Down (Left/Right everywhere, plus L/R on non-tab subpages)
+        u64 pageUpMask   = DPAD_LEFT  | (mainPg ? 0 : HidNpadButton_L);
+        u64 pageDownMask = DPAD_RIGHT | (mainPg ? 0 : HidNpadButton_R);
         int pdir = 0;
-        if (down & LM) { pdir = -1; holdStart2 = lastRep2 = now; }
-        else if (down & RM) { pdir = 1; holdStart2 = lastRep2 = now; }
-        else if ((held & LM) && now - holdStart2 > 400 && now - lastRep2 > 180) { pdir = -1; lastRep2 = now; }
-        else if ((held & RM) && now - holdStart2 > 400 && now - lastRep2 > 180) { pdir = 1; lastRep2 = now; }
+        if (down & pageUpMask) { pdir = -1; holdStart2 = lastRep2 = now; }
+        else if (down & pageDownMask) { pdir = 1; holdStart2 = lastRep2 = now; }
+        else if ((held & pageUpMask) && now - holdStart2 > 380 && now - lastRep2 > 170) { pdir = -1; lastRep2 = now; }
+        else if ((held & pageDownMask) && now - holdStart2 > 380 && now - lastRep2 > 170) { pdir = 1; lastRep2 = now; }
         if (pdir) pageMove(p, pdir);
-        HidAnalogStickState rs = padGetStickPos(&pad, 1);
-        if (std::abs(rs.y) > 6000) { p.scroll -= (int)(rs.y / 32767.0 * 22); clampScroll(p); }
 
-        if ((down & HidNpadButton_A) && p.focus >= 0 && p.items[p.focus].action) {
+        // Smooth Right Stick scrolling
+        HidAnalogStickState rs = padGetStickPos(&pad, 1);
+        if (std::abs(rs.y) > 5500) {
+            p.scroll -= (int)(rs.y / 32767.0 * 24);
+            clampScroll(p);
+        }
+
+        if ((down & HidNpadButton_A) && p.focus >= 0 && p.focus < (int)p.items.size() && p.items[p.focus].action) {
             p.items[p.focus].action();
             continue;
         }
 
+        // Touch & Kinetic Scrolling
+        int vTop = viewTop(p), vBot = viewBot();
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_QUIT) running = false;
@@ -2010,18 +3534,18 @@ static int runApp() {
                 float x = e.tfinger.x * SW, y = e.tfinger.y * SH;
                 startY = lastY = y;
                 vel = 0; accum = 0; lastMoveT = SDL_GetTicks(); overscroll = 0; overFired = false;
-                sbDrag = x > 1225 && y > VIEW_TOP && y < VIEW_BOT;
+                sbDrag = (x > SW - 28 && y > vTop && y < vBot);
             } else if (e.type == SDL_FINGERMOTION && touching) {
                 float y = e.tfinger.y * SH;
                 if (sbDrag) {
-                    int mx = std::max(0, p.contentH - (VIEW_BOT - VIEW_TOP));
-                    float frac = (y - VIEW_TOP) / (float)(VIEW_BOT - VIEW_TOP);
+                    int mx = std::max(0, p.contentH - (vBot - vTop));
+                    float frac = (y - vTop) / (float)(vBot - vTop);
                     p.scroll = (int)(frac * mx);
                     clampScroll(p);
                 } else {
                     if (!dragged && std::fabs(y - startY) > 14) dragged = true;
                     if (dragged) {
-                        int mxs = std::max(0, p.contentH - (VIEW_BOT - VIEW_TOP));
+                        int mxs = std::max(0, p.contentH - (vBot - vTop));
                         int want = p.scroll - (int)(y - lastY);
                         if (want > mxs && p.loadMore) {
                             overscroll += want - mxs;
@@ -2034,8 +3558,7 @@ static int runApp() {
                         Uint32 tn = SDL_GetTicks();
                         float inst = (y - lastY) / (float)std::max<Uint32>(1, tn - lastMoveT);
                         vel = 0.5f * vel + 0.5f * inst;
-                        if (vel > 6.0f) vel = 6.0f;
-                        if (vel < -6.0f) vel = -6.0f;
+                        vel = std::max(-6.0f, std::min(6.0f, vel));
                         lastMoveT = tn;
                     }
                     lastY = y;
@@ -2048,6 +3571,7 @@ static int runApp() {
             }
         }
         if (stackPages.empty()) break;
+
         {
             Uint32 nf = SDL_GetTicks();
             float dt = (float)(nf - lastFrame);
@@ -2065,19 +3589,22 @@ static int runApp() {
                     clampScroll(*cur);
                     if (cur->scroll == old) vel = 0;
                 }
-                vel *= expf(-dt / 350.0f);
+                vel *= std::exp(-dt / 340.0f);
             } else if (!touching) {
                 vel = 0;
             }
         }
+
         pollImages(*stackPages.back());
         drawPage(*stackPages.back());
-        SDL_Delay(4);
+        if (!gHasVsync) SDL_Delay(14);
     }
 
+    remove("sdmc:/switch/ghbrowser/_pkg_download.zip");
     for (auto* pg : stackPages) delete pg;
     stackPages.clear();
     clearTexCache();
+    uiClearCaches();
     for (auto& kv : fonts) if (kv.second) TTF_CloseFont(kv.second);
     IMG_Quit();
     TTF_Quit();
@@ -2093,6 +3620,13 @@ static int runApp() {
 }
 
 int main(int argc, char* argv[]) {
+    if (argc >= 1 && argv && argv[0] && argv[0][0]) {
+        std::string a0 = argv[0];
+        if (endsWithCI(a0, ".nro")) {
+            if (a0.rfind("sdmc:/", 0) == 0) gSelfNroPath = a0;
+            else if (a0[0] == '/') gSelfNroPath = "sdmc:" + a0;
+        }
+    }
     try {
         return runApp();
     } catch (const std::exception& ex) {

@@ -2,10 +2,10 @@
   <img src="icon.jpg" alt="GitHub browser for Nintendo Switch logo" width="160">
 </p>
 
-<h1 align="center">GitHub browser for Nintendo Switch</h1>
+<h1 align="center">GitHub Browser for Nintendo Switch</h1>
 
 <p align="center">
-  Find homebrew on GitHub, read READMEs and download release files straight to your microSD card, right from your console.
+  Discover recent Nintendo Switch homebrew on GitHub, read formatted READMEs with images, and smartly install release packages (<code>.zip</code>, <code>.nro</code>, <code>.ovl</code>) straight to your microSD card from your console.
 </p>
 
 ## Screenshots
@@ -24,61 +24,53 @@
 
 ## Features
 
-- **Search** GitHub repositories for `Nintendo Switch` plus your own words, sorted by last update (date and time shown for each repository).
-- **README viewer** with Markdown formatting and images.
-- **Releases**: browse releases, read release notes and download files to the SD card with a progress screen.
-- **Endless list**: more repositories load automatically when you reach the end (button, d-pad or swipe).
-- **Favorites**: save repositories and open them quickly later.
-- **Search history** of the last 20 queries.
-- **Touch support** with kinetic scrolling, page up/down buttons and a scrollbar.
-- **Two languages**: Russian and English. The default follows the console language and can be changed in settings.
-- **Settings** saved to the SD card, including the default download folder with a folder picker.
+- **Category Tabs & Global Search**: switch instantly between presets (`All Switch`, `Games / Ports`, `Overlays`, `Atmosphere`, `Homebrew`, `With Releases`) via `L` / `R` or touch, plus an optional global GitHub search mode.
+- **Dual UI Themes**: choose between `GitHub Dark` (`#0d1117`) and `Switch Horizon Dark` (`#2d2d2d`) with unified repository cards (language dot, stars, release tag badge, installed state, favorite heart) and crisp 60 FPS hardware-accelerated rendering.
+- **QR Code GitHub Sign-In**:
+  - Built-in local Wi-Fi QR Phone Bridge (scan the QR code on your Switch with your phone and beam a token in one tap), GitHub OAuth Device Flow (`github.com/login/device`), and manual token entry.
+  - Raises your API quota from 60 to **5,000 requests/hr** and unlocks live release version tags directly on feed cards via GraphQL.
+- **Smart Package Installer**:
+  - Built-in `.zip` inspector & streaming extractor with file preview and automatic Atmosphere/Switch layout detection (`sdmc:/`, `sdmc:/switch/<app>/`, `sdmc:/switch/.overlays/`, automatic outer-folder unwrapping).
+  - Smart placement for `.nro` homebrew apps and `.ovl` Tesla/Ultrahand overlays.
+  - **Installed Version Tracking**: remembers which release tag you installed and highlights available updates right in the feed and Favorites.
+- **Repo Info Header & Enhanced README Viewer**: repository summary card (language, stars, forks, license, topics, installed path, quick release action), GitHub Markdown alerts (`[!NOTE]`, `[!IMPORTANT]`, `[!WARNING]`), and parallel multi-threaded PNG/JPG/WebP image loading.
+- **Smart Favorites**: `NEW` update badges persist until you actually open the updated repository.
+- **Self-Update**: automatically checks for new `GH Browser` releases on startup and updates your `.nro` in place.
 
 ## Controls
 
 | Button | Action |
 | --- | --- |
-| A | Open / download |
-| B | Back (on the main screen: refresh and reset search) |
-| X | Search (on a repository screen: add or remove favorite) |
-| Y | Releases of the selected repository |
-| ZR | Favorites |
-| - | Settings |
+| A | Open / select / install |
+| B | Back (on main screen: clear active search filter or refresh feed) |
+| Y | Jump to releases of the selected repository |
+| X | Search (on repository / favorites screens: add or remove favorite) |
+| L / R | Switch category tabs (on subpages: page up / page down) |
+| ZL | Cycle sort order (Last updated / Stars / Best match) |
+| ZR | Open Favorites |
+| - | Settings (GitHub account, UI theme, language, download folder, updates) |
 | + | Exit |
-| D-pad / left stick up and down | Move selection |
-| D-pad / left stick left and right, L, R | Page up / page down |
-| Right stick | Smooth scrolling |
+| D-pad / Left stick | Up/Down: move focus • Left/Right: page up / page down |
+| Right stick / Touchscreen | Smooth & kinetic scrolling, full touch support for tabs, cards, and hints |
 
 ## Installation
 
-1. Download `ghbrowser.nro` from the [Releases](../../releases) page or from the latest GitHub Actions run.
-2. Copy it to `sdmc:/switch/` on your microSD card.
-3. Launch it from the Homebrew Menu (hold **R** while starting a game or press the album button, depending on your setup).
+1. Download `ghbrowser.nro` from the [Releases](../../releases) page.
+2. Copy it to `sdmc:/switch/ghbrowser/ghbrowser.nro` (or `sdmc:/switch/ghbrowser.nro`).
+3. Launch it from the Homebrew Menu on an Atmosphere-enabled Nintendo Switch.
 
-The console needs an internet connection.
+## Settings & Data
 
-## Settings and data
-
-Everything is stored in `sdmc:/switch/ghbrowser/settings.json`: language, download folder, search history and favorites. A log is written to `sdmc:/ghbrowser_log.txt`.
-
-Files are saved to `sdmc:/switch` by default. You can pick any folder in the settings.
-
-## Limitations
-
-- The app uses the public GitHub API without a token, so requests are rate limited. If you see an error such as HTTP 403, wait a minute and try again.
-- Search shows up to 1000 results per query (a GitHub limit).
-- Downloading and running homebrew is done at your own risk.
+All settings, GitHub token, favorites, search history, and installed package records are stored in `sdmc:/switch/ghbrowser/settings.json`. Runtime logs are written to `sdmc:/ghbrowser_log.txt`.
 
 ## Building
 
-The project is built with [devkitPro](https://devkitpro.org/) (libnx, SDL2, SDL2_ttf, SDL2_image, curl). A ready build is produced by the GitHub Actions workflow in `.github/workflows/build.yml`.
+Built with [devkitPro](https://devkitpro.org/) (`libnx`, `SDL2`, `SDL2_ttf`, `SDL2_image`, `libwebp`, `curl`, `zlib`). Automated builds and releases are handled by `.github/workflows/build.yml`.
 
-Locally, with devkitPro installed:
-
-```
-make
+```bash
+make -j2
 ```
 
 ## Author
 
-Max Jansen, jansen.max.dev@gmail.com
+Max Jansen — jansen.max.dev@gmail.com
