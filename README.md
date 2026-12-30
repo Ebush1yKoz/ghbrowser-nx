@@ -24,7 +24,7 @@
 
 ## Features
 
-- **Category Tabs & Global Search**: switch instantly between presets (`All Switch`, `Games / Ports`, `Overlays`, `Atmosphere`, `Homebrew`, `With Releases`) via `L` / `R` or touch, plus an optional global GitHub search mode.
+- **Category Tabs & Global Search**: switch instantly without UI blocking between presets (`All Switch`, `With Releases`, `Games / Ports`, `Overlays`, `Atmosphere`, `Homebrew`) via `L` / `R` or touch, plus an optional global GitHub search mode.
 - **Dual UI Themes**: choose between `GitHub Dark` (`#0d1117`) and `Switch Horizon Dark` (`#2d2d2d`) with unified repository cards (language dot, stars, release tag badge, installed state, favorite heart) and crisp 60 FPS hardware-accelerated rendering.
 - **QR Code GitHub Sign-In**:
   - Built-in local Wi-Fi QR Phone Bridge (scan the QR code on your Switch with your phone and beam a token in one tap), GitHub OAuth Device Flow (`github.com/login/device`), and manual token entry.

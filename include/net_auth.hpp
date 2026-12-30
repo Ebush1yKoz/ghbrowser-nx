@@ -11,11 +11,15 @@
 extern std::string gGithubToken;
 extern std::string gGithubUser;
 extern std::string gOauthClientId;
-extern bool gTokenInvalid;
+extern std::atomic<bool> gTokenInvalid;
 
-extern int gRateLimit;
-extern int gRateRemaining;
-extern long long gRateReset;
+extern std::atomic<int> gRateLimit;
+extern std::atomic<int> gRateRemaining;
+extern std::atomic<long long> gRateReset;
+
+// Thread-safe token accessors for background workers
+std::string getGithubTokenSnapshot();
+void setGithubTokenSnapshot(const std::string& token);
 
 // Total bytes currently occupied by decoded README/release SDL_Textures
 extern std::atomic<long long> gImgBytes;
@@ -27,11 +31,13 @@ std::string rateLimitText(int lang);
 // Cancellable HTTP GET with optional 5-minute RAM cache and automatic GitHub auth header
 bool httpGet(const std::string& url, std::string& out, std::string& err,
              const char* accept = "Accept: application/vnd.github+json",
-             bool useCache = true, PadState* cancelPad = nullptr);
+             bool useCache = true, PadState* cancelPad = nullptr,
+             std::atomic<bool>* cancelFlag = nullptr);
 
 bool httpPostJson(const std::string& url, const std::string& jsonBody,
                   std::string& out, std::string& err,
-                  const std::string& bearerToken = "", PadState* cancelPad = nullptr);
+                  const std::string& bearerToken = "", PadState* cancelPad = nullptr,
+                  std::atomic<bool>* cancelFlag = nullptr);
 
 bool httpPostForm(const std::string& url, const std::string& formBody,
                   std::string& out, std::string& err, PadState* cancelPad = nullptr);

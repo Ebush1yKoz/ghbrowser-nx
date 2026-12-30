@@ -9,6 +9,7 @@
 #include <ctime>
 #include <fcntl.h>
 #include <map>
+#include <mutex>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -18,15 +19,17 @@ using json = nlohmann::json;
 std::string gGithubToken;
 std::string gGithubUser;
 std::string gOauthClientId;
-bool gTokenInvalid = false;
+std::atomic<bool> gTokenInvalid{false};
 
-int gRateLimit = -1;
-int gRateRemaining = -1;
-long long gRateReset = 0;
+std::atomic<int> gRateLimit{-1};
+std::atomic<int> gRateRemaining{-1};
+std::atomic<long long> gRateReset{0};
 
 std::atomic<long long> gImgBytes{0};
 
 namespace {
+
+static std::mutex sNetMtx;
 
 struct CacheEntry {
     std::string body;
@@ -65,22 +68,28 @@ static size_t headerCb(char* buffer, size_t size, size_t nitems, void*) {
     if (colon != std::string::npos) {
         std::string key = lowerAscii(trimAscii(line.substr(0, colon)));
         std::string val = trimAscii(line.substr(colon + 1));
-        if (key == "x-ratelimit-limit") gRateLimit = std::atoi(val.c_str());
-        else if (key == "x-ratelimit-remaining") gRateRemaining = std::atoi(val.c_str());
-        else if (key == "x-ratelimit-reset") gRateReset = std::atoll(val.c_str());
+        if (key == "x-ratelimit-limit") gRateLimit.store(std::atoi(val.c_str()));
+        else if (key == "x-ratelimit-remaining") gRateRemaining.store(std::atoi(val.c_str()));
+        else if (key == "x-ratelimit-reset") gRateReset.store(std::atoll(val.c_str()));
     }
     return total;
 }
 
 struct CancelCtx {
     PadState* pad = nullptr;
+    std::atomic<bool>* flag = nullptr;
     Uint32 lastPoll = 0;
     bool cancelled = false;
 };
 
 static int cancelXferCb(void* p, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
     CancelCtx* ctx = (CancelCtx*)p;
-    if (!ctx || !ctx->pad) return 0;
+    if (!ctx) return 0;
+    if (ctx->flag && ctx->flag->load()) {
+        ctx->cancelled = true;
+        return 1;
+    }
+    if (!ctx->pad) return 0;
     Uint32 now = SDL_GetTicks();
     if (now - ctx->lastPoll < 50) return ctx->cancelled ? 1 : 0;
     ctx->lastPoll = now;
@@ -93,7 +102,7 @@ static int cancelXferCb(void* p, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
 }
 
 static void setupBaseCurl(CURL* c, long connectTimeoutSec = 10, long totalTimeoutSec = 22) {
-    curl_easy_setopt(c, CURLOPT_USERAGENT, "ghbrowser-nx/0.11.0");
+    curl_easy_setopt(c, CURLOPT_USERAGENT, "ghbrowser-nx/0.11.1");
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
@@ -105,7 +114,7 @@ static void setupBaseCurl(CURL* c, long connectTimeoutSec = 10, long totalTimeou
 
 static std::string formatHttpError(long code, const std::string& body) {
     if (code == 403 || code == 429) {
-        if (body.find("rate limit") != std::string::npos || gRateRemaining == 0) {
+        if (body.find("rate limit") != std::string::npos || gRateRemaining.load() == 0) {
             return "HTTP " + std::to_string(code) + " (Rate Limit)";
         }
     }
@@ -114,7 +123,18 @@ static std::string formatHttpError(long code, const std::string& body) {
 
 } // namespace
 
+std::string getGithubTokenSnapshot() {
+    std::lock_guard<std::mutex> lk(sNetMtx);
+    return gGithubToken;
+}
+
+void setGithubTokenSnapshot(const std::string& token) {
+    std::lock_guard<std::mutex> lk(sNetMtx);
+    gGithubToken = token;
+}
+
 void clearApiCache() {
+    std::lock_guard<std::mutex> lk(sNetMtx);
     sApiCache.clear();
 }
 
@@ -128,18 +148,23 @@ std::string urlEncode(const std::string& s) {
 }
 
 std::string rateLimitText(int lang) {
-    if (gRateLimit <= 0 || gRateRemaining < 0) {
+    int lim = gRateLimit.load();
+    int rem = gRateRemaining.load();
+    if (lim <= 0 || rem < 0) {
         return lang == 0 ? "неизвестно (будет обновлено при запросе)" : "unknown (updated after first request)";
     }
     char buf[96];
-    snprintf(buf, sizeof(buf), "%d / %d", gRateRemaining, gRateLimit);
+    snprintf(buf, sizeof(buf), "%d / %d", rem, lim);
     return buf;
 }
 
 bool httpGet(const std::string& url, std::string& out, std::string& err,
-             const char* accept, bool useCache, PadState* cancelPad) {
+             const char* accept, bool useCache, PadState* cancelPad,
+             std::atomic<bool>* cancelFlag) {
+    if (cancelFlag && cancelFlag->load()) { err = "cancelled"; return false; }
     std::string cacheKey = std::string(accept ? accept : "") + "|" + url;
     if (useCache) {
+        std::lock_guard<std::mutex> lk(sNetMtx);
         auto it = sApiCache.find(cacheKey);
         if (it != sApiCache.end() && (SDL_GetTicks() - it->second.tick) < CACHE_TTL_MS) {
             out = it->second.body;
@@ -148,9 +173,11 @@ bool httpGet(const std::string& url, std::string& out, std::string& err,
     }
 
     bool ghApi = isGithubApiUrl(url);
-    bool sendToken = ghApi && !gGithubToken.empty();
+    std::string tokSnap = ghApi ? getGithubTokenSnapshot() : "";
+    bool sendToken = ghApi && !tokSnap.empty();
 
     for (int attempt = 1; attempt <= 2; attempt++) {
+        if (cancelFlag && cancelFlag->load()) { err = "cancelled"; return false; }
         out.clear();
         CURL* c = curl_easy_init();
         if (!c) { err = "curl init"; return false; }
@@ -159,7 +186,7 @@ bool httpGet(const std::string& url, std::string& out, std::string& err,
         if (accept && accept[0]) headers = curl_slist_append(headers, accept);
         if (ghApi) headers = curl_slist_append(headers, "X-GitHub-Api-Version: 2022-11-28");
         if (sendToken) {
-            std::string auth = "Authorization: Bearer " + gGithubToken;
+            std::string auth = "Authorization: Bearer " + tokSnap;
             headers = curl_slist_append(headers, auth.c_str());
         }
 
@@ -170,8 +197,8 @@ bool httpGet(const std::string& url, std::string& out, std::string& err,
         curl_easy_setopt(c, CURLOPT_WRITEDATA, &out);
         if (ghApi) curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, headerCb);
 
-        CancelCtx cctx{cancelPad, SDL_GetTicks(), false};
-        if (cancelPad) {
+        CancelCtx cctx{cancelPad, cancelFlag, SDL_GetTicks(), false};
+        if (cancelPad || cancelFlag) {
             curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
             curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, cancelXferCb);
             curl_easy_setopt(c, CURLOPT_XFERINFODATA, &cctx);
@@ -183,20 +210,20 @@ bool httpGet(const std::string& url, std::string& out, std::string& err,
         curl_slist_free_all(headers);
         curl_easy_cleanup(c);
 
-        if (cctx.cancelled || rc == CURLE_ABORTED_BY_CALLBACK) {
+        if (cctx.cancelled || rc == CURLE_ABORTED_BY_CALLBACK || (cancelFlag && cancelFlag->load())) {
             err = "cancelled";
             return false;
         }
         if (rc == CURLE_OK && code == 200) {
             if (useCache && out.size() < 256 * 1024) {
+                std::lock_guard<std::mutex> lk(sNetMtx);
                 if (sApiCache.size() >= MAX_CACHE_ENTRIES) sApiCache.erase(sApiCache.begin());
                 sApiCache[cacheKey] = {out, SDL_GetTicks()};
             }
             return true;
         }
         if (rc == CURLE_OK && code == 401 && sendToken) {
-            // Token expired or revoked: mark invalid and retry public endpoint without token
-            gTokenInvalid = true;
+            gTokenInvalid.store(true);
             sendToken = false;
             attempt--;
             continue;
@@ -206,14 +233,16 @@ bool httpGet(const std::string& url, std::string& out, std::string& err,
             return false;
         }
         err = curl_easy_strerror(rc);
-        if (attempt < 2) svcSleepThread(600000000LL);
+        if (attempt < 2 && !(cancelFlag && cancelFlag->load())) svcSleepThread(400000000LL);
     }
     return false;
 }
 
 bool httpPostJson(const std::string& url, const std::string& jsonBody,
                   std::string& out, std::string& err,
-                  const std::string& bearerToken, PadState* cancelPad) {
+                  const std::string& bearerToken, PadState* cancelPad,
+                  std::atomic<bool>* cancelFlag) {
+    if (cancelFlag && cancelFlag->load()) { err = "cancelled"; return false; }
     out.clear();
     CURL* c = curl_easy_init();
     if (!c) { err = "curl init"; return false; }
@@ -222,7 +251,7 @@ bool httpPostJson(const std::string& url, const std::string& jsonBody,
     curl_slist* headers = nullptr;
     headers = curl_slist_append(headers, "Accept: application/json");
     headers = curl_slist_append(headers, "Content-Type: application/json");
-    std::string tok = !bearerToken.empty() ? bearerToken : (ghApi ? gGithubToken : "");
+    std::string tok = !bearerToken.empty() ? bearerToken : (ghApi ? getGithubTokenSnapshot() : "");
     if (!tok.empty()) {
         std::string auth = "Authorization: Bearer " + tok;
         headers = curl_slist_append(headers, auth.c_str());
@@ -238,8 +267,8 @@ bool httpPostJson(const std::string& url, const std::string& jsonBody,
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &out);
     if (ghApi) curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, headerCb);
 
-    CancelCtx cctx{cancelPad, SDL_GetTicks(), false};
-    if (cancelPad) {
+    CancelCtx cctx{cancelPad, cancelFlag, SDL_GetTicks(), false};
+    if (cancelPad || cancelFlag) {
         curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
         curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, cancelXferCb);
         curl_easy_setopt(c, CURLOPT_XFERINFODATA, &cctx);
@@ -251,7 +280,10 @@ bool httpPostJson(const std::string& url, const std::string& jsonBody,
     curl_slist_free_all(headers);
     curl_easy_cleanup(c);
 
-    if (cctx.cancelled || rc == CURLE_ABORTED_BY_CALLBACK) { err = "cancelled"; return false; }
+    if (cctx.cancelled || rc == CURLE_ABORTED_BY_CALLBACK || (cancelFlag && cancelFlag->load())) {
+        err = "cancelled";
+        return false;
+    }
     if (rc == CURLE_OK && code >= 200 && code < 300) return true;
     if (rc == CURLE_OK) { err = formatHttpError(code, out); return false; }
     err = curl_easy_strerror(rc);

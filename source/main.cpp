@@ -19,6 +19,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -27,7 +28,7 @@
 
 using json = nlohmann::json;
 
-#define APP_VERSION_STR "0.11.0"
+#define APP_VERSION_STR "0.11.1"
 
 // ---------- Data Models ----------
 
@@ -176,27 +177,36 @@ static std::string gQuery;
 static int gSort = 0;     // 0 = updated, 1 = stars, 2 = best match
 static int gCategory = 0; // 0..5 category tabs
 
-static const int NUM_CATEGORIES = 6;
+enum CategoryId {
+    CAT_ALL        = 0,
+    CAT_RELEASES   = 1,
+    CAT_PORTS      = 2,
+    CAT_OVERLAYS   = 3,
+    CAT_ATMOSPHERE = 4,
+    CAT_HOMEBREW   = 5,
+    NUM_CATEGORIES = 6
+};
+
 static std::string categoryLabel(int idx) {
     switch (idx) {
-        case 0: return T("Все Switch", "All Switch");
-        case 1: return T("Игры / Порты", "Games / Ports");
-        case 2: return T("Оверлеи", "Overlays");
-        case 3: return "Atmosphere";
-        case 4: return T("Утилиты", "Homebrew");
-        case 5: return T("С релизами", "With Releases");
+        case CAT_ALL:        return T("Все Switch", "All Switch");
+        case CAT_RELEASES:   return T("С релизами", "With Releases");
+        case CAT_PORTS:      return T("Игры / Порты", "Games / Ports");
+        case CAT_OVERLAYS:   return T("Оверлеи", "Overlays");
+        case CAT_ATMOSPHERE: return "Atmosphere";
+        case CAT_HOMEBREW:   return T("Утилиты", "Homebrew");
     }
     return "Switch";
 }
 
 static std::string categoryBaseQuery(int idx) {
     switch (idx) {
-        case 0: return "Nintendo Switch";
-        case 1: return "Nintendo Switch port";
-        case 2: return "Nintendo Switch overlay";
-        case 3: return "Nintendo Switch atmosphere";
-        case 4: return "Nintendo Switch homebrew";
-        case 5: return "Nintendo Switch nro";
+        case CAT_ALL:        return "Nintendo Switch";
+        case CAT_RELEASES:   return "Nintendo Switch nro";
+        case CAT_PORTS:      return "Nintendo Switch port";
+        case CAT_OVERLAYS:   return "Nintendo Switch overlay";
+        case CAT_ATMOSPHERE: return "Nintendo Switch atmosphere";
+        case CAT_HOMEBREW:   return "Nintendo Switch homebrew";
     }
     return "Nintendo Switch";
 }
@@ -418,6 +428,7 @@ static bool loadSettings() {
         gSet.globalSearch = j["global_search"].get<bool>();
 
     gGithubToken = trimStr(jStr(j, "github_token"));
+    setGithubTokenSnapshot(gGithubToken);
     gGithubUser = trimStr(jStr(j, "github_user"));
     gOauthClientId = trimStr(jStr(j, "oauth_client_id"));
 
@@ -854,10 +865,18 @@ static void extractImages(std::string& line, std::vector<std::string>& urls) {
 
 // ---------- GitHub Search (GraphQL Turbo + REST Fallback) & Releases ----------
 
-static std::string buildEffectiveQuery() {
-    if (gSet.globalSearch && !gQuery.empty()) return gQuery;
-    std::string base = categoryBaseQuery(gCategory);
-    if (!gQuery.empty()) base += " " + gQuery;
+struct FeedQueryParams {
+    int category = 0;
+    int sort = 0;
+    bool globalSearch = false;
+    std::string query;
+    std::string token;
+};
+
+static std::string buildEffectiveQueryFor(const FeedQueryParams& qp) {
+    if (qp.globalSearch && !qp.query.empty()) return qp.query;
+    std::string base = categoryBaseQuery(qp.category);
+    if (!qp.query.empty()) base += " " + qp.query;
     return base;
 }
 
@@ -887,20 +906,28 @@ static Repo parseRestRepo(const json& it) {
     return r;
 }
 
+static std::mutex gGqlCacheMtx;
 static std::map<std::string, std::pair<std::string, Uint32>> gGqlCache;
 
-static bool loadReposGraphQL(std::vector<Repo>& repos, std::string& cursor, bool& hasMore, bool forceRefresh, std::string& err) {
-    if (gGithubToken.empty()) return false;
-    if (forceRefresh) gGqlCache.clear();
+static void clearGqlCache() {
+    std::lock_guard<std::mutex> lk(gGqlCacheMtx);
+    gGqlCache.clear();
+}
 
-    std::string q = buildEffectiveQuery();
-    if (gCategory == 5 && !gSet.globalSearch) {
+static bool fetchReposGraphQL(const FeedQueryParams& qp, std::vector<Repo>& repos,
+                              std::string& cursor, bool& hasMore, bool forceRefresh,
+                              std::string& err, std::atomic<bool>* cancelFlag) {
+    if (qp.token.empty()) return false;
+    if (forceRefresh) clearGqlCache();
+
+    std::string q = buildEffectiveQueryFor(qp);
+    if (qp.category == CAT_RELEASES && !qp.globalSearch) {
         // On "With Releases" tab with GraphQL, search broader Switch repos and filter to actual releases > 0!
         q = "Nintendo Switch";
-        if (!gQuery.empty()) q += " " + gQuery;
+        if (!qp.query.empty()) q += " " + qp.query;
     }
-    if (gSort == 0) q += " sort:updated-desc";
-    else if (gSort == 1) q += " sort:stars-desc";
+    if (qp.sort == 0) q += " sort:updated-desc";
+    else if (qp.sort == 1) q += " sort:stars-desc";
 
     std::string gql =
         "query($q:String!, $after:String) {"
@@ -930,18 +957,20 @@ static bool loadReposGraphQL(std::vector<Repo>& repos, std::string& cursor, bool
     else vars["after"] = nullptr;
     payload["variables"] = vars;
 
-    // Session cache key for GraphQL query
     std::string cacheKey = payload.dump();
     std::string resp;
 
     if (!forceRefresh) {
+        std::lock_guard<std::mutex> lk(gGqlCacheMtx);
         auto it = gGqlCache.find(cacheKey);
         if (it != gGqlCache.end() && (SDL_GetTicks() - it->second.second) < 5 * 60 * 1000) {
             resp = it->second.first;
         }
     }
     if (resp.empty()) {
-        if (!httpPostJson("https://api.github.com/graphql", cacheKey, resp, err, "", &pad)) return false;
+        if (!httpPostJson("https://api.github.com/graphql", cacheKey, resp, err, qp.token, nullptr, cancelFlag))
+            return false;
+        std::lock_guard<std::mutex> lk(gGqlCacheMtx);
         if (gGqlCache.size() > 32) gGqlCache.clear();
         gGqlCache[cacheKey] = {resp, SDL_GetTicks()};
     }
@@ -954,8 +983,8 @@ static bool loadReposGraphQL(std::vector<Repo>& repos, std::string& cursor, bool
 
     if (j["data"].contains("rateLimit") && j["data"]["rateLimit"].is_object()) {
         const auto& rl = j["data"]["rateLimit"];
-        if (rl.contains("limit") && rl["limit"].is_number()) gRateLimit = rl["limit"].get<int>();
-        if (rl.contains("remaining") && rl["remaining"].is_number()) gRateRemaining = rl["remaining"].get<int>();
+        if (rl.contains("limit") && rl["limit"].is_number()) gRateLimit.store(rl["limit"].get<int>());
+        if (rl.contains("remaining") && rl["remaining"].is_number()) gRateRemaining.store(rl["remaining"].get<int>());
     }
 
     const auto& sr = j["data"]["search"];
@@ -1004,25 +1033,28 @@ static bool loadReposGraphQL(std::vector<Repo>& repos, std::string& cursor, bool
                 n["releases"].contains("totalCount") && n["releases"]["totalCount"].is_number())
                 r.releaseCount = n["releases"]["totalCount"].get<int>();
 
-            if (gCategory == 5 && !gSet.globalSearch && r.releaseCount == 0) continue;
+            if (qp.category == CAT_RELEASES && !qp.globalSearch && r.releaseCount == 0) continue;
             repos.push_back(r);
         }
     }
-    if (gSort == 0) {
+    if (qp.sort == 0) {
         std::stable_sort(repos.begin(), repos.end(), [](const Repo& a, const Repo& b) { return a.updated > b.updated; });
     }
     return true;
 }
 
-static bool loadReposRest(std::vector<Repo>& repos, int page, bool forceRefresh, std::string& err) {
-    std::string q = buildEffectiveQuery();
-    std::string sortPart = gSort == 0 ? "&sort=updated&order=desc"
-                         : (gSort == 1 ? "&sort=stars&order=desc" : "");
+static bool fetchReposRest(const FeedQueryParams& qp, std::vector<Repo>& repos,
+                           int page, bool forceRefresh, std::string& err,
+                           std::atomic<bool>* cancelFlag) {
+    std::string q = buildEffectiveQueryFor(qp);
+    std::string sortPart = qp.sort == 0 ? "&sort=updated&order=desc"
+                         : (qp.sort == 1 ? "&sort=stars&order=desc" : "");
     std::string url = "https://api.github.com/search/repositories?q=" + urlEncode(q) +
                       sortPart + "&per_page=50&page=" + std::to_string(page);
 
     std::string body;
-    if (!httpGet(url, body, err, "Accept: application/vnd.github+json", !forceRefresh, &pad)) return false;
+    if (!httpGet(url, body, err, "Accept: application/vnd.github+json", !forceRefresh, nullptr, cancelFlag))
+        return false;
     json j = json::parse(body, nullptr, false);
     if (j.is_discarded() || !j.contains("items") || !j["items"].is_array()) {
         err = "bad JSON";
@@ -1032,7 +1064,7 @@ static bool loadReposRest(std::vector<Repo>& repos, int page, bool forceRefresh,
         Repo r = parseRestRepo(it);
         if (!r.name.empty()) repos.push_back(r);
     }
-    if (gSort == 0) {
+    if (qp.sort == 0) {
         std::stable_sort(repos.begin(), repos.end(), [](const Repo& a, const Repo& b) { return a.updated > b.updated; });
     }
     return true;
@@ -1100,6 +1132,8 @@ struct Page {
     std::vector<Item> items;
     int scroll = 0, focus = -1, contentH = 0;
     bool showTabs = false;
+    bool feedLoading = false;
+    bool feedLoadingMore = false;
     std::function<void()> yAction;
     std::shared_ptr<ImgLoader> loader;
     std::function<bool(struct Page&)> loadMore;
@@ -1765,6 +1799,29 @@ static void drawPage(Page& p) {
     SDL_Rect wide = {0, vTop - 4, SW, vBot - vTop + 8};
     SDL_RenderSetClipRect(ren, &clip);
 
+    if (p.feedLoading) {
+        int boxW = 580, boxH = 144;
+        int bx = (SW - boxW) / 2;
+        int by = vTop + (vBot - vTop - boxH) / 2;
+        uiFillRound(ren, bx, by, boxW, boxH, 16, pal.cardBg);
+        uiStrokeRound(ren, bx, by, boxW, boxH, 16, 1, pal.cardBorder);
+
+        int phase = (int)((SDL_GetTicks() / 200) % 3);
+        for (int d = 0; d < 3; d++) {
+            SDL_Color dc = (d == phase) ? pal.accent : pal.pillBg;
+            int r = (d == phase) ? 6 : 5;
+            uiFillRound(ren, SW / 2 - 22 + d * 22 - r, by + 26 - r, r * 2, r * 2, r, dc);
+        }
+
+        std::string msg = T("Загрузка репозиториев...", "Loading repositories...");
+        Tex mt = getText(msg, 23, pal.textPrimary, 0, 1);
+        drawText(msg, 23, pal.textPrimary, bx + (boxW - mt.w) / 2, by + 48, 0, 1);
+
+        std::string sub = fitText((gSet.globalSearch && !gQuery.empty()) ? ("GitHub: " + gQuery) : categoryLabel(gCategory), 18, boxW - 40);
+        Tex st = getText(sub, 18, pal.accent);
+        drawText(sub, 18, pal.accent, bx + (boxW - st.w) / 2, by + 90);
+    }
+
     for (size_t i = 0; i < p.items.size(); i++) {
         Item& it = p.items[i];
         int y = vTop + it.y - p.scroll;
@@ -1851,6 +1908,16 @@ static void drawPage(Page& p) {
         }
     }
     SDL_RenderSetClipRect(ren, nullptr);
+
+    if (p.feedLoadingMore) {
+        std::string lm = T("Подгрузка репозиториев...", "Loading more repositories...");
+        Tex lmt = getText(lm, 16, pal.accent, 0, 1);
+        int pw = lmt.w + 36, ph = 32;
+        int px = (SW - pw) / 2, py = vBot - ph - 10;
+        uiFillRound(ren, px, py, pw, ph, 16, pal.cardBg);
+        uiStrokeRound(ren, px, py, pw, ph, 16, 1, pal.accent);
+        drawText(lm, 16, pal.accent, px + 18, py + (ph - lmt.h) / 2, 0, 1);
+    }
 
     if (!p.bottomNote.empty()) {
         drawText(fitText(p.bottomNote, 15, CW), 15, pal.textMuted, X0, vBot - 22);
@@ -2031,7 +2098,10 @@ static void drawPage(Page& p) {
 
 // ---------- Forward Declarations ----------
 
-static Page* buildRepoPage(bool forceRefresh = false);
+struct UpdInfo { std::string tag, url, body; };
+static bool fetchLatestSelfRelease(UpdInfo& u, std::string& err, PadState* cancelPad = &pad, std::atomic<bool>* cancelFlag = nullptr);
+static Page* buildUpdatePage(const UpdInfo& u);
+static void requestMainFeedLoad(bool forceRefresh, bool immediate);
 static Page* buildSettingsPage();
 static Page* buildAuthPage();
 static void openReleases(const Repo& repo);
@@ -2486,7 +2556,7 @@ static void openReadme(const Repo& repoIn) {
     // Fetch releases into cache when authenticated or high quota so Header Card shows exact latest release & asset count!
     std::vector<Release> cachedRels;
     bool relsLoaded = false;
-    if (!gGithubToken.empty() || gRateRemaining > 25) {
+    if (!gGithubToken.empty() || gRateRemaining.load() > 25) {
         std::string rErr;
         if (loadReleases(repo.name, cachedRels, rErr, true)) {
             relsLoaded = true;
@@ -2551,15 +2621,171 @@ static void openReadme(const Repo& repoIn) {
     pushPage(p);
 }
 
-// ---------- Main Feed Page ----------
+// ---------- Non-Blocking Async Main Feed System ----------
 
 struct FeedState {
+    FeedQueryParams params;
     int nextRestPage = 2;
     std::string gqlCursor;
     bool usingGql = false;
     bool more = true;
     std::set<std::string> seen;
 };
+
+struct CachedFeedSnapshot {
+    std::vector<Repo> repos;
+    bool usingGql = false;
+    bool more = false;
+    int nextRestPage = 2;
+    std::string gqlCursor;
+    Uint32 tick = 0;
+};
+
+struct FeedAsyncJob {
+    uint64_t generation = 0;
+    FeedQueryParams params;
+    std::string cacheKey;
+    bool isLoadMore = false;
+    bool forceRefresh = false;
+    bool checkStartupUpdate = false;
+    bool preferGql = false;
+    int inRestPage = 1;
+    std::string inGqlCursor;
+    std::shared_ptr<FeedState> moreState;
+
+    std::atomic<bool> cancel{false};
+    std::atomic<bool> done{false};
+    Thread th{};
+    bool started = false;
+
+    bool ok = false;
+    bool usedGql = false;
+    bool hasMore = false;
+    int outNextRestPage = 2;
+    std::string outGqlCursor;
+    std::vector<Repo> repos;
+    std::string err;
+
+    bool foundSelfUpdate = false;
+    UpdInfo selfUpdate;
+
+    static void entry(void* arg) { ((FeedAsyncJob*)arg)->run(); }
+
+    void run() {
+        if (!isLoadMore) {
+            if (!params.token.empty()) {
+                std::string cur;
+                bool more = false;
+                if (fetchReposGraphQL(params, repos, cur, more, forceRefresh, err, &cancel)) {
+                    ok = true;
+                    usedGql = true;
+                    hasMore = more;
+                    outGqlCursor = cur;
+                }
+            }
+            if (!ok && !cancel.load()) {
+                err.clear();
+                repos.clear();
+                if (fetchReposRest(params, repos, 1, forceRefresh, err, &cancel)) {
+                    ok = true;
+                    usedGql = false;
+                    hasMore = (repos.size() >= 50);
+                    outNextRestPage = 2;
+                }
+            }
+        } else {
+            if (preferGql) {
+                std::string cur = inGqlCursor;
+                bool more = false;
+                if (fetchReposGraphQL(params, repos, cur, more, false, err, &cancel)) {
+                    ok = true;
+                    usedGql = true;
+                    hasMore = more;
+                    outGqlCursor = cur;
+                }
+            } else {
+                if (fetchReposRest(params, repos, inRestPage, false, err, &cancel)) {
+                    ok = true;
+                    usedGql = false;
+                    outNextRestPage = inRestPage + 1;
+                    hasMore = (repos.size() >= 50 && outNextRestPage <= 20);
+                }
+            }
+        }
+
+        if (checkStartupUpdate && !cancel.load()) {
+            UpdInfo u;
+            std::string uErr;
+            if (fetchLatestSelfRelease(u, uErr, nullptr, &cancel) &&
+                isNewerVer(u.tag, std::string("v") + APP_VERSION_STR) &&
+                !u.url.empty()) {
+                foundSelfUpdate = true;
+                selfUpdate = u;
+            }
+        }
+        done.store(true, std::memory_order_release);
+    }
+
+    void startThread() {
+        if (R_SUCCEEDED(threadCreate(&th, entry, this, nullptr, 0x40000, 0x2C, -2))) {
+            if (R_SUCCEEDED(threadStart(&th))) started = true;
+            else threadClose(&th);
+        }
+        if (!started) {
+            run(); // Fallback synchronous execution if thread creation ever fails
+        }
+    }
+};
+
+static std::map<std::string, CachedFeedSnapshot> gParsedFeedCache;
+static std::shared_ptr<FeedAsyncJob> gActiveFeedJob;
+static std::vector<std::shared_ptr<FeedAsyncJob>> gRetiredFeedJobs;
+static uint64_t gFeedGeneration = 0;
+static bool gFeedPending = false;
+static bool gFeedPendingForce = false;
+static bool gFeedCheckUpdateNext = false;
+static bool gAuthChangedReloadFeed = false;
+static Uint32 gFeedStartAt = 0;
+
+static FeedQueryParams currentFeedParams() {
+    FeedQueryParams qp;
+    qp.category = gCategory;
+    qp.sort = gSort;
+    qp.globalSearch = gSet.globalSearch && !gQuery.empty();
+    qp.query = gQuery;
+    qp.token = gGithubToken;
+    return qp;
+}
+
+static std::string makeFeedCacheKey(const FeedQueryParams& qp) {
+    char b[64];
+    snprintf(b, sizeof(b), "%d|%d|%d|%d|", qp.category, qp.sort, qp.globalSearch ? 1 : 0, qp.token.empty() ? 0 : 1);
+    return std::string(b) + qp.query;
+}
+
+static void retireActiveFeedJob() {
+    if (gActiveFeedJob) {
+        gActiveFeedJob->cancel.store(true);
+        gRetiredFeedJobs.push_back(gActiveFeedJob);
+        gActiveFeedJob.reset();
+    }
+}
+
+static void reapRetiredFeedJobs(bool waitAll) {
+    for (auto it = gRetiredFeedJobs.begin(); it != gRetiredFeedJobs.end();) {
+        auto& job = *it;
+        if (waitAll || job->done.load(std::memory_order_acquire)) {
+            if (job->started) {
+                threadWaitForExit(&job->th);
+                threadClose(&job->th);
+                job->started = false;
+            }
+            it = gRetiredFeedJobs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
 
 static void appendRepoCards(Page& p, const std::vector<Repo>& repos, FeedState& st) {
     for (const auto& r : repos) {
@@ -2573,84 +2799,196 @@ static void appendRepoCards(Page& p, const std::vector<Repo>& repos, FeedState& 
     }
 }
 
-static Page* buildRepoPage(bool forceRefresh) {
-    drawLoadingOverlay(T("Загрузка проектов с GitHub...", "Loading GitHub projects..."),
-                       gSet.globalSearch && !gQuery.empty() ? gQuery : categoryLabel(gCategory));
+static void startFeedLoadMoreAsync(const std::shared_ptr<FeedState>& st) {
+    if (stackPages.empty()) return;
+    Page& pg = *stackPages[0];
+    if (pg.feedLoading || pg.feedLoadingMore || gActiveFeedJob) return;
+    if (!st->more) {
+        toast(T("Больше репозиториев по запросу нет", "No more repositories"));
+        return;
+    }
+    pg.feedLoadingMore = true;
+    auto job = std::make_shared<FeedAsyncJob>();
+    job->generation = gFeedGeneration;
+    job->params = st->params;
+    job->isLoadMore = true;
+    job->preferGql = st->usingGql;
+    job->inRestPage = st->nextRestPage;
+    job->inGqlCursor = st->gqlCursor;
+    job->moreState = st;
+    gActiveFeedJob = job;
+    job->startThread();
+}
 
+static void populateMainFeedSuccess(Page& p, const FeedQueryParams& qp,
+                                    const std::vector<Repo>& repos, bool usedGql,
+                                    bool hasMore, int nextRestPage, const std::string& gqlCursor) {
     const Palette& pal = curTheme();
+    p.items.clear();
+    p.feedLoading = false;
+    p.feedLoadingMore = false;
+
+    auto st = std::make_shared<FeedState>();
+    st->params = qp;
+    st->usingGql = usedGql;
+    st->more = hasMore;
+    st->nextRestPage = nextRestPage;
+    st->gqlCursor = gqlCursor;
+
+    appendRepoCards(p, repos, *st);
+    if (repos.empty()) {
+        addText(p, T("По этому запросу ничего не найдено.", "No repositories matched your query."),
+                21, pal.textSecondary, 12);
+    }
+
+    p.loadMore = [st](Page&) -> bool {
+        startFeedLoadMoreAsync(st);
+        return false;
+    };
+    layoutPage(p);
+}
+
+static void populateMainFeedError(Page& p, const std::string& err) {
+    const Palette& pal = curTheme();
+    p.items.clear();
+    p.feedLoading = false;
+    p.feedLoadingMore = false;
+    p.loadMore = nullptr;
+
+    addText(p, T("Не удалось загрузить список проектов: ", "Failed to load repositories: ") + err,
+            22, pal.red, 12, true);
+    if (err.find("Rate Limit") != std::string::npos && gGithubToken.empty()) {
+        addText(p, T("Без входа в аккаунт GitHub ограничивает поиск до 10 запросов в минуту и 60 в час.",
+                     "Without signing in, GitHub limits search to 10 req/min and API to 60 req/hr."),
+                19, pal.textSecondary, 14);
+        Item& ab = addButton(p, T("Войти в GitHub по QR-коду с телефона (5000 запросов/час)",
+                                  "Sign in to GitHub via Phone QR Code (5,000 req/hr)"),
+                             T("Войти", "Sign in"),
+                             []() { deferred = []() { pushPage(buildAuthPage()); }; }, ICON_USER);
+        ab.primaryBtn = true;
+    }
+    addButton(p, T("Повторить загрузку", "Retry"), "B",
+              []() { deferred = []() { requestMainFeedLoad(true, true); }; }, ICON_REFRESH);
+    layoutPage(p);
+}
+
+static Page* createMainFeedShellPage() {
     Page* p = new Page();
     p->showTabs = true;
+    p->feedLoading = true;
     p->titleFn = []() {
         if (gSet.globalSearch && !gQuery.empty()) return "GitHub: " + gQuery;
         return std::string("GH Browser");
     };
-
-    auto st = std::make_shared<FeedState>();
-    std::vector<Repo> repos;
-    std::string err;
-
-    if (!gGithubToken.empty() && loadReposGraphQL(repos, st->gqlCursor, st->more, forceRefresh, err)) {
-        st->usingGql = true;
-    } else {
-        st->usingGql = false;
-        err.clear();
-        if (!loadReposRest(repos, 1, forceRefresh, err)) {
-            st->more = false;
-            addText(*p, T("Не удалось загрузить список проектов: ", "Failed to load repositories: ") + err,
-                    22, pal.red, 12, true);
-            if (err.find("Rate Limit") != std::string::npos && gGithubToken.empty()) {
-                addText(*p, T("Без входа в аккаунт GitHub ограничивает поиск до 10 запросов в минуту и 60 в час.",
-                              "Without signing in, GitHub limits search to 10 req/min and API to 60 req/hr."),
-                        19, pal.textSecondary, 14);
-                Item& ab = addButton(*p, T("Войти в GitHub по QR-коду с телефона (5000 запросов/час)",
-                                           "Sign in to GitHub via Phone QR Code (5,000 req/hr)"),
-                                     T("Войти", "Sign in"),
-                                     []() { deferred = []() { pushPage(buildAuthPage()); }; }, ICON_USER);
-                ab.primaryBtn = true;
-            }
-            addButton(*p, T("Повторить загрузку", "Retry"), "B",
-                      []() { deferred = []() { replaceTop(buildRepoPage(true)); }; }, ICON_REFRESH);
-        } else if (repos.size() < 50) {
-            st->more = false;
-        }
-    }
-
-    appendRepoCards(*p, repos, *st);
-    if (repos.empty() && err.empty()) {
-        addText(*p, T("По этому запросу ничего не найдено.", "No repositories matched your query."),
-                21, pal.textSecondary, 12);
-    }
-
-    p->loadMore = [st](Page& pg) -> bool {
-        if (!st->more) {
-            toast(T("Больше репозиториев по запросу нет", "No more repositories"));
-            return false;
-        }
-        drawLoadingOverlay(T("Подгрузка следующих проектов...", "Loading more repositories..."),
-                           T("Нажми B для отмены", "Press B to cancel"));
-        std::vector<Repo> more;
-        std::string e;
-        if (st->usingGql) {
-            if (!loadReposGraphQL(more, st->gqlCursor, st->more, false, e)) {
-                if (e != "cancelled") toast(T("Ошибка подгрузки: ", "Load error: ") + e);
-                return false;
-            }
-        } else {
-            if (!loadReposRest(more, st->nextRestPage, false, e)) {
-                if (e != "cancelled") toast(T("Ошибка подгрузки: ", "Load error: ") + e);
-                return false;
-            }
-            st->nextRestPage++;
-            if (more.size() < 50 || st->nextRestPage > 20) st->more = false;
-        }
-        size_t before = pg.items.size();
-        appendRepoCards(pg, more, *st);
-        computeLayout(pg);
-        return pg.items.size() > before;
-    };
-
     layoutPage(*p);
     return p;
+}
+
+static void requestMainFeedLoad(bool forceRefresh, bool immediate) {
+    if (stackPages.empty()) return;
+    Page& mainP = *stackPages[0];
+    gFeedGeneration++;
+    retireActiveFeedJob();
+
+    FeedQueryParams qp = currentFeedParams();
+    std::string key = makeFeedCacheKey(qp);
+
+    if (forceRefresh) {
+        gParsedFeedCache.erase(key);
+    } else {
+        auto it = gParsedFeedCache.find(key);
+        if (it != gParsedFeedCache.end() && (SDL_GetTicks() - it->second.tick) < 5 * 60 * 1000) {
+            gFeedPending = false;
+            const CachedFeedSnapshot& snap = it->second;
+            populateMainFeedSuccess(mainP, qp, snap.repos, snap.usingGql, snap.more, snap.nextRestPage, snap.gqlCursor);
+            return;
+        }
+    }
+
+    mainP.items.clear();
+    mainP.focus = -1;
+    mainP.scroll = 0;
+    mainP.contentH = 0;
+    mainP.loadMore = nullptr;
+    mainP.feedLoading = true;
+    mainP.feedLoadingMore = false;
+
+    gFeedPending = true;
+    gFeedPendingForce = forceRefresh;
+    gFeedStartAt = SDL_GetTicks() + (immediate ? 0 : 180);
+}
+
+static void tickMainFeedAsync() {
+    reapRetiredFeedJobs(false);
+    if (stackPages.empty()) return;
+    Page& mainP = *stackPages[0];
+
+    if (stackPages.size() == 1 && gAuthChangedReloadFeed) {
+        gAuthChangedReloadFeed = false;
+        gParsedFeedCache.clear();
+        requestMainFeedLoad(false, true);
+    }
+
+    if (gFeedPending && !gActiveFeedJob && (int32_t)(SDL_GetTicks() - gFeedStartAt) >= 0) {
+        gFeedPending = false;
+        auto job = std::make_shared<FeedAsyncJob>();
+        job->generation = gFeedGeneration;
+        job->params = currentFeedParams();
+        job->cacheKey = makeFeedCacheKey(job->params);
+        job->isLoadMore = false;
+        job->forceRefresh = gFeedPendingForce;
+        job->checkStartupUpdate = gFeedCheckUpdateNext;
+        gFeedCheckUpdateNext = false;
+        gActiveFeedJob = job;
+        job->startThread();
+    }
+
+    if (gActiveFeedJob && gActiveFeedJob->done.load(std::memory_order_acquire)) {
+        auto job = gActiveFeedJob;
+        gActiveFeedJob.reset();
+        if (job->started) {
+            threadWaitForExit(&job->th);
+            threadClose(&job->th);
+            job->started = false;
+        }
+
+        if (!job->cancel.load() && job->generation == gFeedGeneration) {
+            if (!job->isLoadMore) {
+                if (job->ok) {
+                    if (gParsedFeedCache.size() >= 16) gParsedFeedCache.clear();
+                    gParsedFeedCache[job->cacheKey] = {
+                        job->repos, job->usedGql, job->hasMore,
+                        job->outNextRestPage, job->outGqlCursor, SDL_GetTicks()
+                    };
+                    populateMainFeedSuccess(mainP, job->params, job->repos, job->usedGql,
+                                            job->hasMore, job->outNextRestPage, job->outGqlCursor);
+                } else if (job->err != "cancelled") {
+                    populateMainFeedError(mainP, job->err);
+                }
+            } else if (job->moreState) {
+                mainP.feedLoadingMore = false;
+                if (job->ok) {
+                    auto& st = *job->moreState;
+                    st.more = job->hasMore;
+                    if (job->usedGql) st.gqlCursor = job->outGqlCursor;
+                    else st.nextRestPage = job->outNextRestPage;
+                    int oldFocus = mainP.focus;
+                    appendRepoCards(mainP, job->repos, st);
+                    computeLayout(mainP);
+                    if (oldFocus >= 0 && oldFocus + 1 < (int)mainP.items.size() && isFocusable(mainP.items[oldFocus + 1])) {
+                        mainP.focus = oldFocus + 1;
+                        ensureVisible(mainP);
+                    }
+                } else if (job->err != "cancelled") {
+                    toast(T("Ошибка подгрузки: ", "Load error: ") + job->err);
+                }
+            }
+        }
+
+        if (job->foundSelfUpdate && stackPages.size() == 1) {
+            pushPage(buildUpdatePage(job->selfUpdate));
+        }
+    }
 }
 
 static void switchCategory(int newCat) {
@@ -2658,16 +2996,12 @@ static void switchCategory(int newCat) {
     if (newCat == gCategory && (!gSet.globalSearch || gQuery.empty())) return;
     gCategory = newCat;
     if (gSet.globalSearch) gSet.globalSearch = false;
-    Page* np = buildRepoPage(false);
-    delete stackPages[0];
-    stackPages[0] = np;
+    requestMainFeedLoad(false, false);
 }
 
 static void cycleSort() {
     gSort = (gSort + 1) % 3;
-    Page* np = buildRepoPage(false);
-    delete stackPages[0];
-    stackPages[0] = np;
+    requestMainFeedLoad(false, false);
 }
 
 // ---------- Search Page ----------
@@ -2680,7 +3014,7 @@ static void executeSearch(const std::string& q) {
         delete stackPages.back();
         stackPages.pop_back();
     }
-    replaceTop(buildRepoPage(false));
+    requestMainFeedLoad(false, true);
 }
 
 static Page* buildSearchPage(const std::string& query) {
@@ -2742,12 +3076,10 @@ static Page* buildSearchPage(const std::string& query) {
 
 // ---------- Self-Update (`argv[0]` aware) ----------
 
-struct UpdInfo { std::string tag, url, body; };
-
-static bool fetchLatestSelfRelease(UpdInfo& u, std::string& err) {
+static bool fetchLatestSelfRelease(UpdInfo& u, std::string& err, PadState* cancelPad, std::atomic<bool>* cancelFlag) {
     std::string body;
     if (!httpGet("https://api.github.com/repos/Ebush1yKoz/ghbrowser-nx/releases/latest", body, err,
-                 "Accept: application/vnd.github+json", false, &pad)) return false;
+                 "Accept: application/vnd.github+json", false, cancelPad, cancelFlag)) return false;
     json j = json::parse(body, nullptr, false);
     if (j.is_discarded() || !j.is_object()) { err = "bad JSON"; return false; }
     u.tag = jStr(j, "tag_name");
@@ -2846,10 +3178,13 @@ static void checkSelfUpdate(bool manual) {
 
 static void applyVerifiedToken(const std::string& token, const std::string& user) {
     gGithubToken = trimStr(token);
+    setGithubTokenSnapshot(gGithubToken);
     gGithubUser = user;
-    gTokenInvalid = false;
+    gTokenInvalid.store(false);
     clearApiCache();
-    gGqlCache.clear();
+    clearGqlCache();
+    gParsedFeedCache.clear();
+    gAuthChangedReloadFeed = true;
     saveSettings();
     toast(T("Вход выполнен: @", "Signed in as @") + user + T(" (лимит 5000/ч)", " (5,000 req/hr)"), 4200);
 }
@@ -3041,7 +3376,7 @@ static Page* buildAuthPage() {
     if (!gGithubToken.empty()) {
         std::string who = !gGithubUser.empty() ? ("@" + gGithubUser) : T("Токен активен", "Token active");
         addText(*p, T("✓ Вы авторизованы: ", "✓ Signed in: ") + who, 23, pal.green, 8, true);
-        if (gTokenInvalid) {
+        if (gTokenInvalid.load()) {
             addText(*p, T("Внимание: сохранённый токен отклонён GitHub (HTTP 401). Обновите вход.",
                           "Warning: saved token was rejected by GitHub (HTTP 401). Please sign in again."),
                     19, pal.red, 10, true);
@@ -3134,11 +3469,15 @@ static Page* buildAuthPage() {
                   []() {
                       deferred = []() {
                           gGithubToken.clear();
+                          setGithubTokenSnapshot("");
                           gGithubUser.clear();
-                          gTokenInvalid = false;
-                          gRateLimit = gRateRemaining = -1;
+                          gTokenInvalid.store(false);
+                          gRateLimit.store(-1);
+                          gRateRemaining.store(-1);
                           clearApiCache();
-                          gGqlCache.clear();
+                          clearGqlCache();
+                          gParsedFeedCache.clear();
+                          gAuthChangedReloadFeed = true;
                           saveSettings();
                           toast(T("Вы вышли из аккаунта", "Signed out"));
                           replaceTop(buildAuthPage());
@@ -3317,8 +3656,17 @@ static void tapAt(Page& p, int x, int y) {
             deferred = []() { delete stackPages.back(); stackPages.pop_back(); };
         } else {
             deferred = []() {
-                if (!gQuery.empty()) { gQuery.clear(); gSet.globalSearch = false; saveSettings(); replaceTop(buildRepoPage(false)); }
-                else { clearApiCache(); replaceTop(buildRepoPage(true)); }
+                if (!gQuery.empty()) {
+                    gQuery.clear();
+                    gSet.globalSearch = false;
+                    saveSettings();
+                    requestMainFeedLoad(false, true);
+                } else {
+                    clearApiCache();
+                    clearGqlCache();
+                    gParsedFeedCache.clear();
+                    requestMainFeedLoad(true, true);
+                }
             };
         }
         return;
@@ -3405,8 +3753,9 @@ static int runApp() {
 #endif
     IMG_Init(imgFlags);
 
-    stackPages.push_back(buildRepoPage(false));
-    checkSelfUpdate(false);
+    stackPages.push_back(createMainFeedShellPage());
+    gFeedCheckUpdateNext = true;
+    requestMainFeedLoad(false, true);
 
     bool running = true;
     bool touching = false, dragged = false, sbDrag = false;
@@ -3472,11 +3821,13 @@ static int runApp() {
                 gQuery.clear();
                 gSet.globalSearch = false;
                 saveSettings();
-                replaceTop(buildRepoPage(false));
+                requestMainFeedLoad(false, true);
                 toast(T("Поисковый фильтр сброшен", "Search filter cleared"), 2200);
             } else {
                 clearApiCache();
-                replaceTop(buildRepoPage(true));
+                clearGqlCache();
+                gParsedFeedCache.clear();
+                requestMainFeedLoad(true, true);
             }
             vel = 0;
             continue;
@@ -3595,11 +3946,14 @@ static int runApp() {
             }
         }
 
+        tickMainFeedAsync();
         pollImages(*stackPages.back());
         drawPage(*stackPages.back());
         if (!gHasVsync) SDL_Delay(14);
     }
 
+    retireActiveFeedJob();
+    reapRetiredFeedJobs(true);
     remove("sdmc:/switch/ghbrowser/_pkg_download.zip");
     for (auto* pg : stackPages) delete pg;
     stackPages.clear();
