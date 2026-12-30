@@ -309,7 +309,7 @@ bool httpPostForm(const std::string& url, const std::string& formBody,
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, writeStrCb);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &out);
 
-    CancelCtx cctx{cancelPad, SDL_GetTicks(), false};
+    CancelCtx cctx{cancelPad, nullptr, SDL_GetTicks(), false};
     if (cancelPad) {
         curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
         curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, cancelXferCb);
@@ -349,7 +349,7 @@ bool verifyGithubToken(const std::string& token, std::string& outUser, std::stri
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &body);
     curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, headerCb);
 
-    CancelCtx cctx{cancelPad, SDL_GetTicks(), false};
+    CancelCtx cctx{cancelPad, nullptr, SDL_GetTicks(), false};
     if (cancelPad) {
         curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
         curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, cancelXferCb);
