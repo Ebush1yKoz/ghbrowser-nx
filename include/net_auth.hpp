@@ -25,6 +25,7 @@ void setGithubTokenSnapshot(const std::string& token);
 extern std::atomic<long long> gImgBytes;
 
 void clearApiCache();
+void shutdownNetPool();
 std::string urlEncode(const std::string& s);
 std::string rateLimitText(int lang);
 

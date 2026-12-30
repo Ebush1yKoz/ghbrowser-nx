@@ -2,7 +2,7 @@
   <img src="icon.jpg" alt="GitHub browser for Nintendo Switch logo" width="160">
 </p>
 
-<h1 align="center">GitHub Browser for Nintendo Switch</h1>
+<h1 align="center">GitHub Browser NX</h1>
 
 <p align="center">
   Discover recent Nintendo Switch homebrew on GitHub, read formatted READMEs with images, and smartly install release packages (<code>.zip</code>, <code>.nro</code>, <code>.ovl</code>) straight to your microSD card from your console.
@@ -46,7 +46,7 @@
 | Y | Jump to releases of the selected repository |
 | X | Search (on repository / favorites screens: add or remove favorite) |
 | L / R | Switch category tabs (on subpages: page up / page down) |
-| ZL | Cycle sort order (Last updated / Stars / Best match) |
+| ZL | Cycle sort order (By date / By stars / Relevance) |
 | ZR | Open Favorites |
 | - | Settings (GitHub account, UI theme, language, download folder, updates) |
 | + | Exit |

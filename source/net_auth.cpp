@@ -30,6 +30,35 @@ std::atomic<long long> gImgBytes{0};
 namespace {
 
 static std::mutex sNetMtx;
+static std::mutex sPoolMtx;
+static std::vector<CURL*> sCurlPool;
+static const size_t MAX_CURL_POOL = 6;
+
+static CURL* acquireCurl() {
+    {
+        std::lock_guard<std::mutex> lk(sPoolMtx);
+        if (!sCurlPool.empty()) {
+            CURL* c = sCurlPool.back();
+            sCurlPool.pop_back();
+            curl_easy_reset(c);
+            return c;
+        }
+    }
+    return curl_easy_init();
+}
+
+static void releaseCurl(CURL* c, bool reusable) {
+    if (!c) return;
+    if (reusable) {
+        std::lock_guard<std::mutex> lk(sPoolMtx);
+        if (sCurlPool.size() < MAX_CURL_POOL) {
+            curl_easy_reset(c);
+            sCurlPool.push_back(c);
+            return;
+        }
+    }
+    curl_easy_cleanup(c);
+}
 
 struct CacheEntry {
     std::string body;
@@ -102,14 +131,18 @@ static int cancelXferCb(void* p, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
 }
 
 static void setupBaseCurl(CURL* c, long connectTimeoutSec = 10, long totalTimeoutSec = 22) {
-    curl_easy_setopt(c, CURLOPT_USERAGENT, "ghbrowser-nx/0.11.1");
+    curl_easy_setopt(c, CURLOPT_USERAGENT, "ghbrowser-nx/0.11.2");
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, ""); // Enable gzip/deflate transparent decompression
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, connectTimeoutSec);
     if (totalTimeoutSec > 0) curl_easy_setopt(c, CURLOPT_TIMEOUT, totalTimeoutSec);
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(c, CURLOPT_DNS_CACHE_TIMEOUT, 300L);
+    curl_easy_setopt(c, CURLOPT_DNS_CACHE_TIMEOUT, 600L);
+    curl_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L);
+    curl_easy_setopt(c, CURLOPT_MAXCONNECTS, 6L);
+    curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 131072L);
 }
 
 static std::string formatHttpError(long code, const std::string& body) {
@@ -138,13 +171,29 @@ void clearApiCache() {
     sApiCache.clear();
 }
 
+void shutdownNetPool() {
+    std::lock_guard<std::mutex> lk(sPoolMtx);
+    for (CURL* c : sCurlPool) {
+        if (c) curl_easy_cleanup(c);
+    }
+    sCurlPool.clear();
+}
+
 std::string urlEncode(const std::string& s) {
-    CURL* c = curl_easy_init();
-    char* e = c ? curl_easy_escape(c, s.c_str(), (int)s.size()) : nullptr;
-    std::string res = e ? e : s;
-    if (e) curl_free(e);
-    if (c) curl_easy_cleanup(c);
-    return res;
+    std::string out;
+    out.reserve(s.size() * 3);
+    static const char hex[] = "0123456789ABCDEF";
+    for (unsigned char c : s) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back((char)c);
+        } else {
+            out.push_back('%');
+            out.push_back(hex[c >> 4]);
+            out.push_back(hex[c & 15]);
+        }
+    }
+    return out;
 }
 
 std::string rateLimitText(int lang) {
@@ -179,7 +228,7 @@ bool httpGet(const std::string& url, std::string& out, std::string& err,
     for (int attempt = 1; attempt <= 2; attempt++) {
         if (cancelFlag && cancelFlag->load()) { err = "cancelled"; return false; }
         out.clear();
-        CURL* c = curl_easy_init();
+        CURL* c = acquireCurl();
         if (!c) { err = "curl init"; return false; }
 
         curl_slist* headers = nullptr;
@@ -190,7 +239,7 @@ bool httpGet(const std::string& url, std::string& out, std::string& err,
             headers = curl_slist_append(headers, auth.c_str());
         }
 
-        setupBaseCurl(c, 10, 22);
+        setupBaseCurl(c, 8, 20);
         curl_easy_setopt(c, CURLOPT_URL, url.c_str());
         curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
         curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, writeStrCb);
@@ -208,7 +257,7 @@ bool httpGet(const std::string& url, std::string& out, std::string& err,
         long code = 0;
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
         curl_slist_free_all(headers);
-        curl_easy_cleanup(c);
+        releaseCurl(c, rc == CURLE_OK);
 
         if (cctx.cancelled || rc == CURLE_ABORTED_BY_CALLBACK || (cancelFlag && cancelFlag->load())) {
             err = "cancelled";
@@ -244,7 +293,7 @@ bool httpPostJson(const std::string& url, const std::string& jsonBody,
                   std::atomic<bool>* cancelFlag) {
     if (cancelFlag && cancelFlag->load()) { err = "cancelled"; return false; }
     out.clear();
-    CURL* c = curl_easy_init();
+    CURL* c = acquireCurl();
     if (!c) { err = "curl init"; return false; }
 
     bool ghApi = isGithubApiUrl(url);
@@ -257,7 +306,7 @@ bool httpPostJson(const std::string& url, const std::string& jsonBody,
         headers = curl_slist_append(headers, auth.c_str());
     }
 
-    setupBaseCurl(c, 10, 22);
+    setupBaseCurl(c, 8, 20);
     curl_easy_setopt(c, CURLOPT_URL, url.c_str());
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(c, CURLOPT_POST, 1L);
@@ -278,7 +327,7 @@ bool httpPostJson(const std::string& url, const std::string& jsonBody,
     long code = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
     curl_slist_free_all(headers);
-    curl_easy_cleanup(c);
+    releaseCurl(c, rc == CURLE_OK);
 
     if (cctx.cancelled || rc == CURLE_ABORTED_BY_CALLBACK || (cancelFlag && cancelFlag->load())) {
         err = "cancelled";
@@ -293,14 +342,14 @@ bool httpPostJson(const std::string& url, const std::string& jsonBody,
 bool httpPostForm(const std::string& url, const std::string& formBody,
                   std::string& out, std::string& err, PadState* cancelPad) {
     out.clear();
-    CURL* c = curl_easy_init();
+    CURL* c = acquireCurl();
     if (!c) { err = "curl init"; return false; }
 
     curl_slist* headers = nullptr;
     headers = curl_slist_append(headers, "Accept: application/json");
     headers = curl_slist_append(headers, "Content-Type: application/x-www-form-urlencoded");
 
-    setupBaseCurl(c, 10, 20);
+    setupBaseCurl(c, 8, 18);
     curl_easy_setopt(c, CURLOPT_URL, url.c_str());
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(c, CURLOPT_POST, 1L);
@@ -320,7 +369,7 @@ bool httpPostForm(const std::string& url, const std::string& formBody,
     long code = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
     curl_slist_free_all(headers);
-    curl_easy_cleanup(c);
+    releaseCurl(c, rc == CURLE_OK);
 
     if (cctx.cancelled || rc == CURLE_ABORTED_BY_CALLBACK) { err = "cancelled"; return false; }
     if (rc == CURLE_OK && code >= 200 && code < 300) return true;
@@ -334,7 +383,7 @@ bool verifyGithubToken(const std::string& token, std::string& outUser, std::stri
     if (clean.empty()) { err = "empty token"; return false; }
 
     std::string body;
-    CURL* c = curl_easy_init();
+    CURL* c = acquireCurl();
     if (!c) { err = "curl init"; return false; }
     curl_slist* headers = nullptr;
     headers = curl_slist_append(headers, "Accept: application/vnd.github+json");
@@ -342,7 +391,7 @@ bool verifyGithubToken(const std::string& token, std::string& outUser, std::stri
     std::string auth = "Authorization: Bearer " + clean;
     headers = curl_slist_append(headers, auth.c_str());
 
-    setupBaseCurl(c, 10, 18);
+    setupBaseCurl(c, 8, 16);
     curl_easy_setopt(c, CURLOPT_URL, "https://api.github.com/user");
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, writeStrCb);
@@ -360,7 +409,7 @@ bool verifyGithubToken(const std::string& token, std::string& outUser, std::stri
     long code = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
     curl_slist_free_all(headers);
-    curl_easy_cleanup(c);
+    releaseCurl(c, rc == CURLE_OK);
 
     if (cctx.cancelled || rc == CURLE_ABORTED_BY_CALLBACK) { err = "cancelled"; return false; }
     if (rc != CURLE_OK) { err = curl_easy_strerror(rc); return false; }
@@ -499,11 +548,12 @@ static int binProgCb(void* u, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
     return (c->cancel && c->cancel->load()) ? 1 : 0;
 }
 
-static bool fetchImageBytes(const std::string& url, std::vector<unsigned char>& out, std::atomic<bool>* cancel) {
-    CURL* c = curl_easy_init();
+static bool fetchImageBytesWithHandle(CURL*& c, const std::string& url, std::vector<unsigned char>& out, std::atomic<bool>* cancel) {
+    if (!c) c = acquireCurl();
     if (!c) return false;
+    curl_easy_reset(c);
     BinFetchCtx ctx{&out, cancel};
-    setupBaseCurl(c, 8, 18);
+    setupBaseCurl(c, 7, 16);
     curl_easy_setopt(c, CURLOPT_URL, url.c_str());
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, binWriteCb);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &ctx);
@@ -513,8 +563,12 @@ static bool fetchImageBytes(const std::string& url, std::vector<unsigned char>& 
     CURLcode rc = curl_easy_perform(c);
     long code = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
-    curl_easy_cleanup(c);
-    return rc == CURLE_OK && code == 200;
+    if (rc != CURLE_OK) {
+        releaseCurl(c, false);
+        c = nullptr;
+        return false;
+    }
+    return code == 200;
 }
 
 } // namespace
@@ -524,19 +578,21 @@ void ImgLoader::threadEntry(void* arg) {
 }
 
 void ImgLoader::workerLoop() {
+    CURL* workerCurl = nullptr;
     while (!cancel.load()) {
         size_t idx = nextIdx.fetch_add(1);
         if (idx >= slots.size()) break;
         ImgSlot* s = slots[idx].get();
         s->state.store(1);
         std::vector<unsigned char> buf;
-        if (fetchImageBytes(s->url, buf, &cancel) && !buf.empty() && !cancel.load()) {
+        if (fetchImageBytesWithHandle(workerCurl, s->url, buf, &cancel) && !buf.empty() && !cancel.load()) {
             s->data.swap(buf);
             s->state.store(2);
         } else {
             s->state.store(3);
         }
     }
+    if (workerCurl) releaseCurl(workerCurl, !cancel.load());
 }
 
 void ImgLoader::start() {

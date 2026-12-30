@@ -1,3 +1,4 @@
+#include "app_icon_data.h"
 #include "net_auth.hpp"
 #include "qrcode.hpp"
 #include "theme.hpp"
@@ -28,7 +29,7 @@
 
 using json = nlohmann::json;
 
-#define APP_VERSION_STR "0.11.1"
+#define APP_VERSION_STR "0.11.2"
 
 // ---------- Data Models ----------
 
@@ -174,8 +175,17 @@ static std::vector<std::string> gHistory;
 static std::map<std::string, InstalledInfo> gInstalled; // key = lowerStr(owner/repo)
 
 static std::string gQuery;
-static int gSort = 0;     // 0 = updated, 1 = stars, 2 = best match
+static int gSort = 0;     // 0 = updated, 1 = stars, 2 = relevance
 static int gCategory = 0; // 0..5 category tabs
+
+static std::string sortLabel(int idx) {
+    switch (idx) {
+        case 0: return T("По дате", "By date");
+        case 1: return T("По звёздам", "By stars");
+        case 2: return T("По совпадению", "Relevance");
+    }
+    return T("По дате", "By date");
+}
 
 enum CategoryId {
     CAT_ALL        = 0,
@@ -531,6 +541,8 @@ static const int BTN_H = 50;
 
 static SDL_Window* win = nullptr;
 static SDL_Renderer* ren = nullptr;
+static SDL_Texture* gAppIconSmallTex = nullptr;
+static SDL_Texture* gAppIconLargeTex = nullptr;
 static PadState pad;
 static PlFontData fontData;
 static std::map<int, TTF_Font*> fonts;
@@ -932,7 +944,7 @@ static bool fetchReposGraphQL(const FeedQueryParams& qp, std::vector<Repo>& repo
     std::string gql =
         "query($q:String!, $after:String) {"
         "  rateLimit { limit remaining resetAt }"
-        "  search(query:$q, type:REPOSITORY, first:50, after:$after) {"
+        "  search(query:$q, type:REPOSITORY, first:30, after:$after) {"
         "    pageInfo { hasNextPage endCursor }"
         "    nodes {"
         "      ... on Repository {"
@@ -1050,7 +1062,7 @@ static bool fetchReposRest(const FeedQueryParams& qp, std::vector<Repo>& repos,
     std::string sortPart = qp.sort == 0 ? "&sort=updated&order=desc"
                          : (qp.sort == 1 ? "&sort=stars&order=desc" : "");
     std::string url = "https://api.github.com/search/repositories?q=" + urlEncode(q) +
-                      sortPart + "&per_page=50&page=" + std::to_string(page);
+                      sortPart + "&per_page=30&page=" + std::to_string(page);
 
     std::string body;
     if (!httpGet(url, body, err, "Accept: application/vnd.github+json", !forceRefresh, nullptr, cancelFlag))
@@ -1070,10 +1082,11 @@ static bool fetchReposRest(const FeedQueryParams& qp, std::vector<Repo>& repos,
     return true;
 }
 
-static bool loadReleases(const std::string& full, std::vector<Release>& rels, std::string& err, bool useCache = true) {
+static bool loadReleases(const std::string& full, std::vector<Release>& rels, std::string& err,
+                         bool useCache = true, PadState* cancelPad = &pad, std::atomic<bool>* cancelFlag = nullptr) {
     std::string body;
     if (!httpGet("https://api.github.com/repos/" + full + "/releases?per_page=30", body, err,
-                 "Accept: application/vnd.github+json", useCache, &pad)) return false;
+                 "Accept: application/vnd.github+json", useCache, cancelPad, cancelFlag)) return false;
     json j = json::parse(body, nullptr, false);
     if (j.is_discarded() || !j.is_array()) { err = "bad JSON"; return false; }
     for (const auto& it : j) {
@@ -1104,6 +1117,8 @@ enum Kind {
     K_BUTTON,
     K_REPO_CARD,
     K_REPO_HEADER,
+    K_APP_BANNER,
+    K_SKELETON,
     K_RULE,
     K_IMAGE
 };
@@ -1127,6 +1142,9 @@ struct Item {
     int y = 0, h = 0;
 };
 
+struct RepoAsyncJob;
+struct ReleasesAsyncJob;
+
 struct Page {
     std::string title;
     std::vector<Item> items;
@@ -1134,6 +1152,10 @@ struct Page {
     bool showTabs = false;
     bool feedLoading = false;
     bool feedLoadingMore = false;
+    bool isRepoPage = false;
+    bool isReleasesPage = false;
+    std::shared_ptr<RepoAsyncJob> repoJob;
+    std::shared_ptr<ReleasesAsyncJob> releasesJob;
     std::function<void()> yAction;
     std::shared_ptr<ImgLoader> loader;
     std::function<bool(struct Page&)> loadMore;
@@ -1152,6 +1174,7 @@ static Uint32 toastUntil = 0;
 // Interactive touch hitboxes in header, tab bar, and footer
 static std::vector<SDL_Rect> tabRects;
 static SDL_Rect exitBtnRect = {0, 0, 0, 0};
+static SDL_Rect sortHeaderRect = {0, 0, 0, 0};
 static SDL_Rect authChipRect = {0, 0, 0, 0};
 static SDL_Rect yPillRect = {0, 0, 0, 0};
 static SDL_Rect xHintRect = {0, 0, 0, 0};
@@ -1237,6 +1260,10 @@ static void computeLayout(Page& p) {
             if (!it.cardRepo.topics.empty()) hh += 34;
             if (findInstalled(it.cardRepo.name) != nullptr) hh += 32;
             it.h = hh + 18 + it.gap;
+        } else if (it.kind == K_APP_BANNER) {
+            it.h = 128 + it.gap;
+        } else if (it.kind == K_SKELETON) {
+            it.h = 210 + it.gap;
         } else if (it.kind == K_RULE) {
             it.h = 22;
         } else if (it.kind == K_IMAGE) {
@@ -1786,6 +1813,85 @@ static void drawRepoHeaderItem(const Item& it, int y) {
     }
 }
 
+static void drawAppBannerItem(const Item& it, int y) {
+    const Palette& pal = curTheme();
+    int ch = it.h - it.gap;
+    uiFillRound(ren, X0, y, CW, ch, 16, pal.cardBg);
+    uiStrokeRound(ren, X0, y, CW, ch, 16, 1, pal.cardBorder);
+
+    int ix = X0 + 22, iy = y + (ch - 92) / 2;
+    if (gAppIconLargeTex) {
+        SDL_Rect dst = {ix, iy, 92, 92};
+        SDL_RenderCopy(ren, gAppIconLargeTex, nullptr, &dst);
+    }
+    int tx = ix + 114;
+    int ty = y + 22;
+    std::string appName = "GitHub Browser NX";
+    Tex nt = getText(appName, 28, pal.textPrimary, 0, 1);
+    drawText(appName, 28, pal.textPrimary, tx, ty, 0, 1);
+    drawBadgePill("v" APP_VERSION_STR, tx + nt.w + 14, ty + 4, 24, pal.accentSoftBg, pal.accent, ICON_NONE, 14);
+
+    ty += 40;
+    drawText(T("Браузер GitHub, просмотр README и умный установщик релизов для Nintendo Switch",
+               "GitHub browser, README viewer & smart release installer for Nintendo Switch"),
+             17, pal.textSecondary, tx, ty);
+    ty += 28;
+    drawText("https://github.com/Ebush1yKoz/ghbrowser-nx", 17, pal.accent, tx, ty);
+}
+
+static void drawSkeletonItem(const Item& it, int y) {
+    const Palette& pal = curTheme();
+    int ch = it.h - it.gap;
+    Uint32 ticks = SDL_GetTicks();
+
+    uiFillRound(ren, X0, y, CW, ch, 14, pal.cardBg);
+    uiStrokeRound(ren, X0, y, CW, ch, 14, 1, pal.cardBorder);
+
+    // Top animated progress sweep bar
+    int barX = X0 + 20, barY = y + 18, barW = CW - 40, barH = 4;
+    uiFillRound(ren, barX, barY, barW, barH, 2, pal.pillBg);
+    float pos = (float)(ticks % 1300) / 1300.0f;
+    float ease = 0.5f - 0.5f * std::cos(pos * 3.1415926f * 2.0f);
+    int segW = std::max(120, barW / 4);
+    int segX = barX + (int)((barW - segW) * ease);
+    uiFillRound(ren, segX, barY, segW, barH, 2, pal.accent);
+
+    // Animated label + pulsing dots
+    int dotPhase = (int)((ticks / 220) % 3);
+    int lx = X0 + 24, ly = y + 36;
+    std::string msg = it.text.empty() ? T("Загрузка данных с GitHub...", "Loading from GitHub...") : it.text;
+    Tex mt = getText(msg, 19, pal.accent, 0, 1);
+    drawText(msg, 19, pal.accent, lx, ly, 0, 1);
+    for (int d = 0; d < 3; d++) {
+        SDL_Color dc = (d == dotPhase) ? pal.accent : pal.pillBg;
+        int r = (d == dotPhase) ? 5 : 4;
+        uiFillRound(ren, lx + mt.w + 16 + d * 16 - r, ly + 12 - r, r * 2, r * 2, r, dc);
+    }
+
+    // Smooth shimmer skeleton lines representing README / releases content
+    float wave = (float)(ticks % 1600) / 1600.0f;
+    auto shimmerColor = [&](float offset) -> SDL_Color {
+        float phase = std::fmod(wave + offset, 1.0f);
+        float glow = 0.5f + 0.5f * std::sin(phase * 6.2831853f);
+        Uint8 mix = (Uint8)(glow * 26);
+        return {
+            (Uint8)std::min(255, pal.pillBg.r + mix),
+            (Uint8)std::min(255, pal.pillBg.g + mix),
+            (Uint8)std::min(255, pal.pillBg.b + mix + 6),
+            255
+        };
+    };
+
+    int sy = y + 82;
+    uiFillRound(ren, X0 + 24, sy, 320, 20, 8, shimmerColor(0.0f));
+    sy += 34;
+    uiFillRound(ren, X0 + 24, sy, CW - 140, 13, 6, shimmerColor(0.18f));
+    sy += 24;
+    uiFillRound(ren, X0 + 24, sy, CW - 260, 13, 6, shimmerColor(0.32f));
+    sy += 24;
+    uiFillRound(ren, X0 + 24, sy, CW - 380, 13, 6, shimmerColor(0.46f));
+}
+
 static void drawPage(Page& p) {
     const Palette& pal = curTheme();
     SDL_SetRenderDrawColor(ren, pal.bg.r, pal.bg.g, pal.bg.b, 255);
@@ -1833,6 +1939,10 @@ static void drawPage(Page& p) {
             SDL_RenderSetClipRect(ren, &clip);
         } else if (it.kind == K_REPO_HEADER) {
             drawRepoHeaderItem(it, y);
+        } else if (it.kind == K_APP_BANNER) {
+            drawAppBannerItem(it, y);
+        } else if (it.kind == K_SKELETON) {
+            drawSkeletonItem(it, y);
         } else if (it.kind == K_TEXT) {
             int wrapW = CW - it.indent - (it.code ? 28 : 0) - (it.bar ? 22 : 0);
             int style = it.bold ? 1 : 0;
@@ -1938,6 +2048,7 @@ static void drawPage(Page& p) {
 
     // Auth / Account chip on main screen
     authChipRect = {0, 0, 0, 0};
+    sortHeaderRect = {0, 0, 0, 0};
     bool mainPg = (stackPages.size() == 1);
     if (mainPg) {
         std::string authStr = !gGithubUser.empty() ? ("@" + gGithubUser)
@@ -1965,10 +2076,29 @@ static void drawPage(Page& p) {
         rightLimit -= 14;
     }
 
+    int titleX = 32;
+    if (mainPg && gAppIconSmallTex) {
+        SDL_Rect icDst = {24, (HEADER_H - 34) / 2, 34, 34};
+        SDL_RenderCopy(ren, gAppIconSmallTex, nullptr, &icDst);
+        titleX = 68;
+    }
     std::string rawTitle = p.titleFn ? p.titleFn() : p.title;
-    std::string fittedTitle = fitText(rawTitle, 24, std::max(140, rightLimit - 36), 1);
+    std::string fittedTitle = fitText(rawTitle, 24, std::max(140, rightLimit - titleX - (mainPg ? 185 : 10)), 1);
     Tex titleT = getText(fittedTitle, 24, pal.textPrimary, 0, 1);
-    drawText(fittedTitle, 24, pal.textPrimary, 36, (HEADER_H - titleT.h) / 2, 0, 1);
+    drawText(fittedTitle, 24, pal.textPrimary, titleX, (HEADER_H - titleT.h) / 2, 0, 1);
+
+    // Nice sort mode pill right next to the title on the main screen (clickable!)
+    if (mainPg) {
+        std::string sLbl = sortLabel(gSort);
+        Tex st = getText(sLbl, 15, pal.accent, 0, 1);
+        int sw = st.w + 38;
+        int sx = titleX + titleT.w + 16;
+        if (sx + sw < rightLimit - 6) {
+            sortHeaderRect = {sx, (HEADER_H - 30) / 2, sw, 30};
+            drawBadgePill(sLbl, sortHeaderRect.x, sortHeaderRect.y, 30, pal.pillBg, pal.accent, ICON_SORT, 15);
+            uiStrokeRound(ren, sortHeaderRect.x, sortHeaderRect.y, sortHeaderRect.w, sortHeaderRect.h, 15, 1, pal.cardBorder);
+        }
+    }
 
     // 3. Category Tabs Bar (Main Screen)
     tabRects.clear();
@@ -2043,7 +2173,7 @@ static void drawPage(Page& p) {
     };
 
     if (mainPg) {
-        std::string sortName = gSort == 0 ? T("Дата", "Date") : (gSort == 1 ? T("Звёзды", "Stars") : T("Точность", "Match"));
+        std::string sortName = sortLabel(gSort);
         addPrompt("-", T("Настройки", "Settings"), ICON_SETTINGS, &minusHintRect);
         addPrompt("ZL", sortName, ICON_SORT, &zlHintRect);
         int unread = countUnreadFavs();
@@ -2506,17 +2636,142 @@ static void openReleaseDetail(const Release& rel, const Repo& repo) {
     pushPage(p);
 }
 
-static void openReleasesWithList(const Repo& repo, const std::vector<Release>& rels) {
+// ---------- Non-Blocking Parallel Async Repo & Releases Loading ----------
+
+struct ReleasesAsyncJob {
+    std::string repoName;
+    std::atomic<bool> cancel{false};
+    std::atomic<bool> done{false};
+    Thread th{};
+    bool started = false;
+    bool ok = false;
+    std::vector<Release> rels;
+    std::string err;
+
+    static void entry(void* arg) { ((ReleasesAsyncJob*)arg)->run(); }
+    void run() {
+        ok = loadReleases(repoName, rels, err, true, nullptr, &cancel);
+        done.store(true, std::memory_order_release);
+    }
+    void start() {
+        if (R_SUCCEEDED(threadCreate(&th, entry, this, nullptr, 0x30000, 0x2C, -2))) {
+            if (R_SUCCEEDED(threadStart(&th))) started = true;
+            else threadClose(&th);
+        }
+        if (!started) run();
+    }
+};
+
+struct RepoAsyncJob {
+    std::string repoName;
+    bool fetchReleases = true;
+    std::atomic<bool> cancel{false};
+    std::atomic<bool> readmeDone{false};
+    std::atomic<bool> relsDone{false};
+    Thread thReadme{};
+    Thread thRels{};
+    bool readmeStarted = false;
+    bool relsStarted = false;
+
+    bool readmeOk = false;
+    std::string readmeMd;
+    std::string readmeErr;
+
+    bool relsOk = false;
+    std::vector<Release> rels;
+    std::string relsErr;
+
+    static void readmeEntry(void* arg) {
+        auto* self = (RepoAsyncJob*)arg;
+        self->readmeOk = httpGet("https://api.github.com/repos/" + self->repoName + "/readme",
+                                 self->readmeMd, self->readmeErr,
+                                 "Accept: application/vnd.github.raw+json", true, nullptr, &self->cancel);
+        self->readmeDone.store(true, std::memory_order_release);
+    }
+    static void relsEntry(void* arg) {
+        auto* self = (RepoAsyncJob*)arg;
+        self->relsOk = loadReleases(self->repoName, self->rels, self->relsErr, true, nullptr, &self->cancel);
+        self->relsDone.store(true, std::memory_order_release);
+    }
+    void start() {
+        if (R_SUCCEEDED(threadCreate(&thReadme, readmeEntry, this, nullptr, 0x40000, 0x2C, -2))) {
+            if (R_SUCCEEDED(threadStart(&thReadme))) readmeStarted = true;
+            else threadClose(&thReadme);
+        }
+        if (!readmeStarted) readmeEntry(this);
+
+        if (fetchReleases) {
+            if (R_SUCCEEDED(threadCreate(&thRels, relsEntry, this, nullptr, 0x30000, 0x2C, -2))) {
+                if (R_SUCCEEDED(threadStart(&thRels))) relsStarted = true;
+                else threadClose(&thRels);
+            }
+            if (!relsStarted) relsEntry(this);
+        } else {
+            relsDone.store(true, std::memory_order_release);
+        }
+    }
+};
+
+static std::vector<std::shared_ptr<RepoAsyncJob>> gRetiredRepoJobs;
+static std::vector<std::shared_ptr<ReleasesAsyncJob>> gRetiredReleasesJobs;
+
+static void retireSubpageJobs(Page* p) {
+    if (!p) return;
+    if (p->repoJob) {
+        p->repoJob->cancel.store(true);
+        gRetiredRepoJobs.push_back(p->repoJob);
+        p->repoJob.reset();
+    }
+    if (p->releasesJob) {
+        p->releasesJob->cancel.store(true);
+        gRetiredReleasesJobs.push_back(p->releasesJob);
+        p->releasesJob.reset();
+    }
+}
+
+static void reapRetiredSubpageJobs(bool waitAll) {
+    for (auto it = gRetiredRepoJobs.begin(); it != gRetiredRepoJobs.end();) {
+        auto& j = *it;
+        bool bothDone = j->readmeDone.load(std::memory_order_acquire) && j->relsDone.load(std::memory_order_acquire);
+        if (waitAll || bothDone) {
+            if (j->readmeStarted) { threadWaitForExit(&j->thReadme); threadClose(&j->thReadme); j->readmeStarted = false; }
+            if (j->relsStarted)   { threadWaitForExit(&j->thRels);   threadClose(&j->thRels);   j->relsStarted = false; }
+            it = gRetiredRepoJobs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = gRetiredReleasesJobs.begin(); it != gRetiredReleasesJobs.end();) {
+        auto& j = *it;
+        if (waitAll || j->done.load(std::memory_order_acquire)) {
+            if (j->started) { threadWaitForExit(&j->th); threadClose(&j->th); j->started = false; }
+            it = gRetiredReleasesJobs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+static void populateReleasesPage(Page& p, const Repo& repo, const std::vector<Release>& rels, const std::string& err) {
+    const Palette& pal = curTheme();
+    p.items.clear();
+    if (!err.empty()) {
+        if (err != "cancelled") {
+            addText(p, T("Ошибка загрузки релизов: ", "Failed to load releases: ") + err, 21, pal.red, 12, true);
+            addButton(p, T("Повторить загрузку", "Retry"), "A",
+                      [repo]() { deferred = [repo]() { delete stackPages.back(); stackPages.pop_back(); openReleases(repo); }; },
+                      ICON_REFRESH);
+        }
+        layoutPage(p);
+        return;
+    }
     if (rels.empty()) {
-        toast(T("У этого проекта пока нет релизов", "This project has no releases yet"));
+        addText(p, T("У этого проекта пока нет опубликованных релизов.", "This project has no published releases yet."),
+                21, pal.textSecondary, 12);
+        layoutPage(p);
         return;
     }
     markFavSeen(repo.name, rels[0].tag);
-
-    const Palette& pal = curTheme();
-    Page* p = new Page();
-    p->hasRepo = true; p->repo = repo; p->favMode = 1;
-    p->title = T("Релизы: ", "Releases: ") + repo.name;
 
     const InstalledInfo* inst = findInstalled(repo.name);
     for (size_t idx = 0; idx < rels.size(); idx++) {
@@ -2528,97 +2783,193 @@ static void openReleasesWithList(const Repo& repo, const std::vector<Release>& r
         std::string right = dayPart(r.date) + "  (" + std::to_string(r.assets.size()) + ")";
         if (inst && inst->tag == r.tag) right = T("✓ Установлено  •  ", "✓ Installed  •  ") + right;
 
-        Item& btn = addButton(*p, title, right, [copy, repo]() { openReleaseDetail(copy, repo); },
+        Item& btn = addButton(p, title, right, [copy, repo]() { openReleaseDetail(copy, repo); },
                               (inst && inst->tag == r.tag) ? ICON_CHECK : ICON_TAG);
         if (idx == 0) btn.primaryBtn = true;
 
         std::string notes = cutUtf8(cleanMarkdownPreview(r.body), 175);
-        if (!notes.empty()) addText(*p, notes, 17, pal.textSecondary, 12);
+        if (!notes.empty()) addText(p, notes, 17, pal.textSecondary, 12);
     }
-    pushPage(p);
+    layoutPage(p);
+}
+
+static void openReleasesWithList(const Repo& repo, const std::vector<Release>& rels) {
+    if (rels.empty()) {
+        toast(T("У этого проекта пока нет релизов", "This project has no releases yet"));
+        return;
+    }
+    Page* p = new Page();
+    p->hasRepo = true;
+    p->repo = repo;
+    p->favMode = 1;
+    p->isReleasesPage = true;
+    p->title = T("Релизы: ", "Releases: ") + repo.name;
+    populateReleasesPage(*p, repo, rels, "");
+    stackPages.push_back(p);
 }
 
 static void openReleases(const Repo& repo) {
-    drawLoadingOverlay(T("Загрузка списка релизов...", "Loading releases..."), repo.name);
-    std::vector<Release> rels;
-    std::string err;
-    if (!loadReleases(repo.name, rels, err)) {
-        if (err != "cancelled") toast(T("Ошибка загрузки релизов: ", "Failed to load releases: ") + err);
-        return;
+    Page* p = new Page();
+    p->hasRepo = true;
+    p->repo = repo;
+    p->favMode = 1;
+    p->isReleasesPage = true;
+    p->title = T("Релизы: ", "Releases: ") + repo.name;
+
+    Item& sk = pushItem(*p, K_SKELETON);
+    sk.text = T("Загрузка списка релизов...", "Loading releases...");
+    sk.gap = 12;
+
+    auto job = std::make_shared<ReleasesAsyncJob>();
+    job->repoName = repo.name;
+    p->releasesJob = job;
+    pushPage(p);
+    job->start();
+}
+
+static void rebuildRepoPageBody(Page& p) {
+    const Palette& pal = curTheme();
+    auto& job = p.repoJob;
+    if (!job) return;
+
+    // Remember scroll if user already started reading header
+    int oldScroll = p.scroll;
+    Repo repo = p.repo;
+
+    bool relsReady = job->relsDone.load(std::memory_order_acquire);
+    bool readmeReady = job->readmeDone.load(std::memory_order_acquire);
+
+    if (relsReady && job->relsOk) {
+        repo.releaseCount = (int)job->rels.size();
+        if (!job->rels.empty()) repo.latestTag = job->rels[0].tag;
+        p.repo = repo;
+        markFavSeen(repo.name, repo.latestTag);
     }
-    openReleasesWithList(repo, rels);
+
+    p.items.clear();
+
+    // 1. Repository Info Header Card (immediately visible!)
+    Item& hdr = pushItem(p, K_REPO_HEADER);
+    hdr.cardRepo = repo;
+    hdr.gap = 12;
+
+    // 2. Quick Releases Button right below Header Card
+    if (relsReady && job->relsOk) {
+        if (!job->rels.empty()) {
+            const Release& latest = job->rels[0];
+            auto cachedRels = job->rels;
+            std::string btnLbl = T("Релизы и файлы — последний: ", "Releases & downloads — latest: ") + latest.tag;
+            std::string rightLbl = T("Файлов: ", "Files: ") + std::to_string(latest.assets.size());
+            Item& rb = addButton(p, btnLbl, rightLbl,
+                [repo, cachedRels]() { openReleasesWithList(repo, cachedRels); }, ICON_DOWNLOAD);
+            rb.primaryBtn = true;
+            p.yAction = [repo, cachedRels]() { openReleasesWithList(repo, cachedRels); };
+        } else {
+            addText(p, T("У этого репозитория нет опубликованных релизов.", "This repository has no published releases."),
+                    18, pal.textMuted, 10);
+        }
+    } else {
+        std::string lbl = !repo.latestTag.empty()
+                        ? (T("Открыть релизы проекта (", "Open project releases (") + repo.latestTag + ")")
+                        : T("Открыть релизы и скачать файлы", "Open releases & download files");
+        Item& rb = addButton(p, lbl, relsReady ? "Y" : "...", [repo]() { openReleases(repo); }, ICON_DOWNLOAD);
+        rb.primaryBtn = true;
+    }
+
+    pushItem(p, K_RULE);
+
+    // 3. README body or smooth animated skeleton shimmer while loading!
+    if (!readmeReady) {
+        Item& sk = pushItem(p, K_SKELETON);
+        sk.text = T("Загрузка описания и файлов репозитория...", "Loading README & releases...");
+        sk.gap = 12;
+    } else if (job->readmeOk) {
+        p.loader = std::make_shared<ImgLoader>();
+        buildMarkdown(p, cutUtf8(job->readmeMd, 75000), repo.name, repo.defaultBranch, p.loader.get());
+        if (p.items.size() <= 3) addText(p, T("README пуст.", "README is empty."), 20, pal.textSecondary, 10);
+        p.loader->start();
+    } else if (job->readmeErr != "cancelled") {
+        addText(p, T("README не загружен: ", "README not available: ") + job->readmeErr, 20, pal.textSecondary, 10);
+        if (job->readmeErr.find("Rate Limit") != std::string::npos && gGithubToken.empty()) {
+            addButton(p, T("Войти в GitHub по QR-коду (снять лимит до 5000/ч)", "Sign in to GitHub via QR (unlock 5,000 req/hr)"),
+                      T("Войти", "Sign in"), []() { deferred = []() { pushPage(buildAuthPage()); }; }, ICON_USER);
+        }
+    }
+
+    computeLayout(p);
+    p.scroll = oldScroll;
+    clampScroll(p);
+    if (p.focus < 0) {
+        for (size_t i = 0; i < p.items.size(); i++) {
+            if (isFocusable(p.items[i])) { p.focus = (int)i; break; }
+        }
+    }
 }
 
 static void openReadme(const Repo& repoIn) {
-    drawLoadingOverlay(T("Открытие репозитория...", "Opening repository..."), repoIn.name);
     Repo repo = repoIn;
-
-    // Fetch releases into cache when authenticated or high quota so Header Card shows exact latest release & asset count!
-    std::vector<Release> cachedRels;
-    bool relsLoaded = false;
-    if (!gGithubToken.empty() || gRateRemaining.load() > 25) {
-        std::string rErr;
-        if (loadReleases(repo.name, cachedRels, rErr, true)) {
-            relsLoaded = true;
-            repo.releaseCount = (int)cachedRels.size();
-            if (!cachedRels.empty()) repo.latestTag = cachedRels[0].tag;
-        }
-    }
     markFavSeen(repo.name, repo.latestTag);
 
-    const Palette& pal = curTheme();
     Page* p = new Page();
     p->title = repo.name;
     p->hasRepo = true;
     p->repo = repo;
     p->favMode = 1;
+    p->isRepoPage = true;
     p->yAction = [repo]() { openReleases(repo); };
 
-    // 1. Repository Info Header Card
+    // Instant non-blocking push: Header Card + Quick Releases Button + Animated Skeleton!
     Item& hdr = pushItem(*p, K_REPO_HEADER);
     hdr.cardRepo = repo;
     hdr.gap = 12;
 
-    // 2. Quick Action Buttons right above README
-    if (relsLoaded) {
-        if (!cachedRels.empty()) {
-            const Release& latest = cachedRels[0];
-            std::string btnLbl = T("Релизы и файлы — последний: ", "Releases & downloads — latest: ") + latest.tag;
-            std::string rightLbl = T("Файлов: ", "Files: ") + std::to_string(latest.assets.size());
-            Item& rb = addButton(*p, btnLbl, rightLbl,
-                [repo, cachedRels]() { openReleasesWithList(repo, cachedRels); }, ICON_DOWNLOAD);
-            rb.primaryBtn = true;
-        } else {
-            addText(*p, T("У этого репозитория нет опубликованных релизов.", "This repository has no published releases."),
-                    18, pal.textMuted, 10);
-        }
-    } else {
-        Item& rb = addButton(*p,
-            !repo.latestTag.empty() ? (T("Открыть релизы проекта (", "Open project releases (") + repo.latestTag + ")")
-                                    : T("Открыть релизы и скачать файлы", "Open releases & download files"),
-            "Y", [repo]() { openReleases(repo); }, ICON_DOWNLOAD);
-        rb.primaryBtn = true;
-    }
+    std::string rbLbl = !repo.latestTag.empty()
+                      ? (T("Открыть релизы проекта (", "Open project releases (") + repo.latestTag + ")")
+                      : T("Открыть релизы и скачать файлы", "Open releases & download files");
+    Item& rb = addButton(*p, rbLbl, "...", [repo]() { openReleases(repo); }, ICON_DOWNLOAD);
+    rb.primaryBtn = true;
 
     pushItem(*p, K_RULE);
 
-    // 3. README Markdown + Parallel Multi-Threaded Image Loader
-    std::string md, err;
-    if (httpGet("https://api.github.com/repos/" + repo.name + "/readme", md, err,
-                "Accept: application/vnd.github.raw+json", true, &pad)) {
-        p->loader = std::make_shared<ImgLoader>();
-        buildMarkdown(*p, cutUtf8(md, 75000), repo.name, repo.defaultBranch, p->loader.get());
-        if (p->items.size() <= 3) addText(*p, T("README пуст.", "README is empty."), 20, pal.textSecondary, 10);
-        p->loader->start();
-    } else if (err != "cancelled") {
-        addText(*p, T("README не загружен: ", "README not available: ") + err, 20, pal.textSecondary, 10);
-        if (err.find("Rate Limit") != std::string::npos && gGithubToken.empty()) {
-            addButton(*p, T("Войти в GitHub по QR-коду (снять лимит до 5000/ч)", "Sign in to GitHub via QR (unlock 5,000 req/hr)"),
-                      T("Войти", "Sign in"), []() { deferred = []() { pushPage(buildAuthPage()); }; }, ICON_USER);
+    Item& sk = pushItem(*p, K_SKELETON);
+    sk.text = T("Загрузка описания и файлов репозитория...", "Loading README & releases...");
+    sk.gap = 12;
+
+    // Launch README and Releases in PARALLEL using pooled Keep-Alive connections!
+    auto job = std::make_shared<RepoAsyncJob>();
+    job->repoName = repo.name;
+    job->fetchReleases = (!gGithubToken.empty() || gRateRemaining.load() > 15);
+    p->repoJob = job;
+
+    pushPage(p);
+    job->start();
+}
+
+static void tickSubpageAsync() {
+    reapRetiredSubpageJobs(false);
+    if (stackPages.size() <= 1) return;
+    Page& cur = *stackPages.back();
+
+    if (cur.isReleasesPage && cur.releasesJob && cur.releasesJob->done.load(std::memory_order_acquire)) {
+        auto job = cur.releasesJob;
+        cur.releasesJob.reset();
+        if (job->started) { threadWaitForExit(&job->th); threadClose(&job->th); job->started = false; }
+        if (!job->cancel.load()) {
+            populateReleasesPage(cur, cur.repo, job->rels, job->ok ? "" : job->err);
         }
     }
 
-    pushPage(p);
+    if (cur.isRepoPage && cur.repoJob) {
+        bool rmDone = cur.repoJob->readmeDone.load(std::memory_order_acquire);
+        bool rlDone = cur.repoJob->relsDone.load(std::memory_order_acquire);
+        if (rmDone && rlDone) {
+            auto job = cur.repoJob;
+            if (job->readmeStarted) { threadWaitForExit(&job->thReadme); threadClose(&job->thReadme); job->readmeStarted = false; }
+            if (job->relsStarted)   { threadWaitForExit(&job->thRels);   threadClose(&job->thRels);   job->relsStarted = false; }
+            if (!job->cancel.load()) rebuildRepoPageBody(cur);
+            cur.repoJob.reset();
+        }
+    }
 }
 
 // ---------- Non-Blocking Async Main Feed System ----------
@@ -2689,7 +3040,7 @@ struct FeedAsyncJob {
                 if (fetchReposRest(params, repos, 1, forceRefresh, err, &cancel)) {
                     ok = true;
                     usedGql = false;
-                    hasMore = (repos.size() >= 50);
+                    hasMore = (repos.size() >= 30);
                     outNextRestPage = 2;
                 }
             }
@@ -2708,7 +3059,7 @@ struct FeedAsyncJob {
                     ok = true;
                     usedGql = false;
                     outNextRestPage = inRestPage + 1;
-                    hasMore = (repos.size() >= 50 && outNextRestPage <= 20);
+                    hasMore = (repos.size() >= 30 && outNextRestPage <= 33);
                 }
             }
         }
@@ -2877,8 +3228,8 @@ static Page* createMainFeedShellPage() {
     p->showTabs = true;
     p->feedLoading = true;
     p->titleFn = []() {
-        if (gSet.globalSearch && !gQuery.empty()) return "GitHub: " + gQuery;
-        return std::string("GH Browser");
+        if (gSet.globalSearch && !gQuery.empty()) return "GitHub Browser NX: " + gQuery;
+        return std::string("GitHub Browser NX");
     };
     layoutPage(*p);
     return p;
@@ -2915,7 +3266,7 @@ static void requestMainFeedLoad(bool forceRefresh, bool immediate) {
 
     gFeedPending = true;
     gFeedPendingForce = forceRefresh;
-    gFeedStartAt = SDL_GetTicks() + (immediate ? 0 : 180);
+    gFeedStartAt = SDL_GetTicks() + (immediate ? 0 : 100);
 }
 
 static void tickMainFeedAsync() {
@@ -3584,13 +3935,13 @@ static Page* buildSettingsPage() {
               T("Выбрать", "Browse"),
               []() { deferred = []() { pushPage(buildDirPage(gSet.dir)); }; }, ICON_FOLDER);
 
-    addButton(*p, T("Проверить обновления GH Browser", "Check for GH Browser updates"),
+    addButton(*p, T("Проверить обновления GitHub Browser NX", "Check for GitHub Browser NX updates"),
               std::string("v") + APP_VERSION_STR,
               []() { deferred = []() { checkSelfUpdate(true); }; }, ICON_REFRESH);
 
     pushItem(*p, K_RULE);
-    addText(*p, "GitHub Browser for Nintendo Switch  •  v" APP_VERSION_STR, 22, pal.textPrimary, 6, true);
-    addText(*p, "https://github.com/Ebush1yKoz/ghbrowser-nx", 19, pal.accent, 8);
+    Item& banner = pushItem(*p, K_APP_BANNER);
+    banner.gap = 12;
     p->bottomNote = T("Автор: ", "Author: ") + std::string("Max Jansen, ") + std::to_string(currentYear()) +
                     "  •  jansen.max.dev@gmail.com";
     layoutPage(*p);
@@ -3634,6 +3985,10 @@ static bool hitRect(const SDL_Rect& r, int x, int y) {
 
 static void tapAt(Page& p, int x, int y) {
     if (hitRect(exitBtnRect, x, y)) { gQuitRequest = true; return; }
+    if (stackPages.size() == 1 && hitRect(sortHeaderRect, x, y)) {
+        deferred = []() { cycleSort(); };
+        return;
+    }
     if (stackPages.size() == 1 && hitRect(authChipRect, x, y)) {
         deferred = []() { pushPage(buildAuthPage()); };
         return;
@@ -3653,7 +4008,12 @@ static void tapAt(Page& p, int x, int y) {
     }
     if (hitRect(bHintRect, x, y)) {
         if (stackPages.size() > 1) {
-            deferred = []() { delete stackPages.back(); stackPages.pop_back(); };
+            deferred = []() {
+                Page* back = stackPages.back();
+                retireSubpageJobs(back);
+                delete back;
+                stackPages.pop_back();
+            };
         } else {
             deferred = []() {
                 if (!gQuery.empty()) {
@@ -3708,7 +4068,16 @@ static void tapAt(Page& p, int x, int y) {
 
 static int runApp() {
     logLine("start v" APP_VERSION_STR);
-    socketInitializeDefault();
+    SocketInitConfig sockCfg = *socketGetDefaultInitConfig();
+    sockCfg.tcp_tx_buf_size     = 0x10000;
+    sockCfg.tcp_rx_buf_size     = 0x20000;
+    sockCfg.tcp_tx_buf_max_size = 0x20000;
+    sockCfg.tcp_rx_buf_max_size = 0x40000;
+    sockCfg.sb_efficiency       = 4;
+    sockCfg.num_bsd_sessions    = 6;
+    if (R_FAILED(socketInitialize(&sockCfg))) {
+        socketInitializeDefault();
+    }
     curl_global_init(CURL_GLOBAL_DEFAULT);
     plInitialize(PlServiceType_User);
     timeOk = R_SUCCEEDED(timeInitialize());
@@ -3729,7 +4098,7 @@ static int runApp() {
 
     if (SDL_Init(SDL_INIT_VIDEO) != 0) { logLine("SDL_Init failed"); return 1; }
     TTF_Init();
-    win = SDL_CreateWindow("GH Browser", 0, 0, SW, SH, 0);
+    win = SDL_CreateWindow("GitHub Browser NX", 0, 0, SW, SH, 0);
     if (!win) { logLine("window failed"); return 1; }
 
     ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
@@ -3752,6 +4121,28 @@ static int runApp() {
     imgFlags |= IMG_INIT_WEBP;
 #endif
     IMG_Init(imgFlags);
+
+    // Load embedded small (header) & large (Settings banner) app icons
+    {
+        SDL_RWops* rwS = SDL_RWFromConstMem(APP_ICON_SMALL_PNG, (int)APP_ICON_SMALL_PNG_len);
+        if (rwS) {
+            SDL_Surface* sf = IMG_Load_RW(rwS, 1);
+            if (sf) {
+                gAppIconSmallTex = SDL_CreateTextureFromSurface(ren, sf);
+                if (gAppIconSmallTex) SDL_SetTextureBlendMode(gAppIconSmallTex, SDL_BLENDMODE_BLEND);
+                SDL_FreeSurface(sf);
+            }
+        }
+        SDL_RWops* rwL = SDL_RWFromConstMem(APP_ICON_LARGE_PNG, (int)APP_ICON_LARGE_PNG_len);
+        if (rwL) {
+            SDL_Surface* sf = IMG_Load_RW(rwL, 1);
+            if (sf) {
+                gAppIconLargeTex = SDL_CreateTextureFromSurface(ren, sf);
+                if (gAppIconLargeTex) SDL_SetTextureBlendMode(gAppIconLargeTex, SDL_BLENDMODE_BLEND);
+                SDL_FreeSurface(sf);
+            }
+        }
+    }
 
     stackPages.push_back(createMainFeedShellPage());
     gFeedCheckUpdateNext = true;
@@ -3787,7 +4178,9 @@ static int runApp() {
         if (down & HidNpadButton_Plus) running = false;
 
         if ((down & HidNpadButton_B) && !mainPg) {
-            delete stackPages.back();
+            Page* back = stackPages.back();
+            retireSubpageJobs(back);
+            delete back;
             stackPages.pop_back();
             continue;
         }
@@ -3947,6 +4340,7 @@ static int runApp() {
         }
 
         tickMainFeedAsync();
+        tickSubpageAsync();
         pollImages(*stackPages.back());
         drawPage(*stackPages.back());
         if (!gHasVsync) SDL_Delay(14);
@@ -3954,9 +4348,13 @@ static int runApp() {
 
     retireActiveFeedJob();
     reapRetiredFeedJobs(true);
+    for (auto* pg : stackPages) retireSubpageJobs(pg);
+    reapRetiredSubpageJobs(true);
     remove("sdmc:/switch/ghbrowser/_pkg_download.zip");
     for (auto* pg : stackPages) delete pg;
     stackPages.clear();
+    if (gAppIconSmallTex) { SDL_DestroyTexture(gAppIconSmallTex); gAppIconSmallTex = nullptr; }
+    if (gAppIconLargeTex) { SDL_DestroyTexture(gAppIconLargeTex); gAppIconLargeTex = nullptr; }
     clearTexCache();
     uiClearCaches();
     for (auto& kv : fonts) if (kv.second) TTF_CloseFont(kv.second);
@@ -3967,6 +4365,7 @@ static int runApp() {
     SDL_Quit();
     plExit();
     if (timeOk) timeExit();
+    shutdownNetPool();
     curl_global_cleanup();
     socketExit();
     logLine("exit ok");
